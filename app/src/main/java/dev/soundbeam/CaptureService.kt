@@ -34,6 +34,7 @@ class CaptureService : Service() {
     private var record: AudioRecord? = null
     private var thread: Thread? = null
     @Volatile private var running = false
+    private var volumeKeys: VolumeKeys? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,6 +102,7 @@ class CaptureService : Service() {
             val session = StreamSession(applicationContext)
             session.start()
             Engine.session = session
+            volumeKeys = VolumeKeys(this).also { it.start() }
             running = true
             Engine.running.value = true
             if (Engine.selected.value.isEmpty() && !Engine.httpEnabled.value && !Engine.saveEnabled.value) {
@@ -156,6 +158,8 @@ class CaptureService : Service() {
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
 
+        volumeKeys?.stop()
+        volumeKeys = null
         Engine.session?.let { s ->
             Engine.session = null
             runCatching { s.stop() }

@@ -95,7 +95,8 @@ class StreamSession(private val ctx: Context) : StreamEnv {
                 Protocol.SONOS -> SonosOutput(d)
                 Protocol.HEOS -> HeosOutput(d)
                 Protocol.DLNA -> DlnaOutput(d)
-                Protocol.ARIACAST, Protocol.RECEIVER -> AriaCastOutput(d)
+                Protocol.RECEIVER -> if (d.txt["live"] == "1") dev.soundbeam.outputs.LiveOutput(d) else AriaCastOutput(d)
+                Protocol.ARIACAST -> AriaCastOutput(d)
                 Protocol.LIVE -> dev.soundbeam.outputs.LiveOutput(d)
             }
         } catch (e: Exception) {

@@ -44,7 +44,13 @@ class MainActivity : ComponentActivity() {
                 val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
                     if (grants[Manifest.permission.RECORD_AUDIO] == true) {
                         val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                        // Android 14+: offer only "entire screen" (single-app sharing can't capture other apps' audio well)
+                        val intent = if (android.os.Build.VERSION.SDK_INT >= 34) {
+                            mpm.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                        } else {
+                            mpm.createScreenCaptureIntent()
+                        }
+                        projectionLauncher.launch(intent)
                     } else {
                         Engine.status.value = "SoundBeam needs the audio permission to pick up sound from other apps"
                     }

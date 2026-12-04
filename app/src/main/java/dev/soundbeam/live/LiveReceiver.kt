@@ -86,7 +86,7 @@ class LiveReceiver(private val name: String) {
                 val p = DatagramPacket(buf, buf.size)
                 s.receive(p)
                 if (p.length != LiveProtocol.PROBE.size || !buf.copyOf(p.length).contentEquals(LiveProtocol.PROBE)) continue
-                val reply = JSONObject().put("name", name).put("port", LiveProtocol.AUDIO_PORT).toString().toByteArray()
+                val reply = JSONObject().put("name", name).put("port", LiveProtocol.AUDIO_PORT).put("kind", "phone").toString().toByteArray()
                 s.send(DatagramPacket(reply, reply.size, p.address, p.port))
             } catch (_: SocketTimeoutException) {
             } catch (_: Exception) {

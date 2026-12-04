@@ -324,7 +324,11 @@ private fun StatusLine(g: SpeakerGroup, isOn: Boolean, running: Boolean, state: 
 
 @Composable
 private fun VolumeSlider(id: String, modifier: Modifier = Modifier) {
-    var v by remember(id) { mutableFloatStateOf(Engine.volumeFor(id).toFloat()) }
+    val volumes by Engine.volumes.collectAsState()
+    var dragging by remember(id) { mutableStateOf(false) }
+    var local by remember(id) { mutableFloatStateOf(Engine.volumeFor(id).toFloat()) }
+    // Follow volume-key presses unless the user is dragging right now
+    val v = if (dragging) local else (volumes[id] ?: Engine.volumeFor(id)).toFloat()
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Icon(
             painterResource(R.drawable.ic_speaker), "Volume",
@@ -332,8 +336,16 @@ private fun VolumeSlider(id: String, modifier: Modifier = Modifier) {
         )
         Spacer(Modifier.width(8.dp))
         Slider(
-            value = v, onValueChange = { v = it },
-            onValueChangeFinished = { Engine.setVolume(id, v.toInt()) },
+            value = v,
+            onValueChange = {
+                dragging = true
+                local = it
+                Engine.setVolumeLive(id, it.toInt()) // heard while dragging
+            },
+            onValueChangeFinished = {
+                dragging = false
+                Engine.setVolume(id, local.toInt())
+            },
             valueRange = 0f..100f, modifier = Modifier.weight(1f),
         )
         Text(

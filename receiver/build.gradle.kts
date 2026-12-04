@@ -12,7 +12,7 @@ android {
         minSdk = 22 // Fire OS 5+ / Android TV 5.1+
         targetSdk = 35
         versionCode = 4
-        versionName = "0.4.0"
+        versionName = "0.6.0"
     }
 
     // Release signing: set SOUNDBEAM_KEYSTORE (path) and SOUNDBEAM_KEYSTORE_PASSWORD.

@@ -31,7 +31,12 @@ object Discovery {
         val aria = async { runCatching { ariaCastBroadcast(ctx) }.getOrDefault(emptyList()) }
         val live = async(Dispatchers.IO) {
             runCatching { dev.soundbeam.live.LiveProtocol.discover() }.getOrDefault(emptyList()).map {
-                Device("live:${it.host}", it.name, Protocol.LIVE, it.host, it.port, model = "Listening")
+                if (it.kind == "receiver") {
+                    // A SoundBeam Receiver (Fire TV / Android TV) that speaks the low-delay Live protocol
+                    Device("rx:${it.host}", it.name, Protocol.RECEIVER, it.host, it.port, txt = mapOf("live" to "1"), model = "SoundBeam Receiver")
+                } else {
+                    Device("live:${it.host}", it.name, Protocol.LIVE, it.host, it.port, model = "Listening")
+                }
             }
         }
 
@@ -75,6 +80,10 @@ object Discovery {
                 }
             }
         }
+
+        // Prefer the low-delay Live connection over AriaCast for SoundBeam Receivers
+        val liveReceiverHosts = devices.filter { it.protocol == Protocol.RECEIVER && it.txt["live"] == "1" }.map { it.host }.toSet()
+        devices.removeAll { it.protocol == Protocol.RECEIVER && it.txt["live"] != "1" && it.host in liveReceiverHosts }
 
         devices.distinctBy { it.id }
             .sortedWith(compareBy<Device>({ it.protocol.ordinal }, { it.name.lowercase() }))

@@ -18,9 +18,10 @@ import java.nio.ByteOrder
  * phone hotspot this adds well under 0.1 s, versus 1–3 s for AirPlay/Cast/DLNA buffering.
  *
  * Packet: "SBL1" | type:u8 | channels:u8 | frames:u16 | seq:u32 | sampleRate:u32 | payload
- *   type 0 = audio (payload = interleaved s16le), 1 = info (payload = UTF-8 sender name), 2 = stop
+ *   type 0 = audio (payload = interleaved s16le), 1 = info (payload = UTF-8 sender name), 2 = stop,
+ *   3 = metadata (payload = UTF-8 JSON)
  * Discovery: sender broadcasts "SBL1?" to UDP [DISCOVERY_PORT]; receivers answer with JSON
- *   {"name": "...", "port": 12890}.
+ *   {"name": "...", "port": 12890, "kind": "phone" | "receiver"}.
  */
 object LiveProtocol {
     const val AUDIO_PORT = 12890
@@ -30,6 +31,8 @@ object LiveProtocol {
     const val TYPE_AUDIO = 0
     const val TYPE_INFO = 1
     const val TYPE_STOP = 2
+    /** JSON now-playing info (title, artist, album, artworkUrl) for receivers with a screen. */
+    const val TYPE_META = 3
     private val MAGIC = byteArrayOf('S'.code.toByte(), 'B'.code.toByte(), 'L'.code.toByte(), '1'.code.toByte())
     val PROBE = "SBL1?".toByteArray()
 
@@ -79,7 +82,7 @@ object LiveProtocol {
                 for (i in 0 until n) pcm[i] = bb.short
                 Packet(type, seq, rate, channels, pcm, null)
             }
-            TYPE_INFO -> Packet(type, seq, rate, channels, ShortArray(0), String(data, HEADER, len - HEADER))
+            TYPE_INFO, TYPE_META -> Packet(type, seq, rate, channels, ShortArray(0), String(data, HEADER, len - HEADER))
             else -> Packet(type, seq, rate, channels, ShortArray(0), null)
         }
     }
@@ -96,7 +99,7 @@ object LiveProtocol {
         return out.toList()
     }
 
-    data class Found(val name: String, val host: String, val port: Int)
+    data class Found(val name: String, val host: String, val port: Int, val kind: String = "phone")
 
     /** Finds phones that are in "Listen to a friend" mode on the same Wi-Fi or hotspot. */
     fun discover(timeoutMs: Int = 1500): List<Found> {
@@ -115,7 +118,7 @@ object LiveProtocol {
                     s.receive(p)
                     val j = runCatching { JSONObject(String(p.data, 0, p.length)) }.getOrNull() ?: continue
                     val host = p.address.hostAddress ?: continue
-                    found[host] = Found(j.optString("name", "Phone"), host, j.optInt("port", AUDIO_PORT))
+                    found[host] = Found(j.optString("name", "Phone"), host, j.optInt("port", AUDIO_PORT), j.optString("kind", "phone"))
                 } catch (_: SocketTimeoutException) {
                 }
             }
@@ -153,6 +156,11 @@ class LiveSender(host: String, private val port: Int, private val senderName: St
 
     fun sendInfo() {
         val p = LiveProtocol.encode(LiveProtocol.TYPE_INFO, seq, sampleRate, channels, null, 0, 0, text = senderName)
+        runCatching { socket.send(DatagramPacket(p, p.size, address, port)) }
+    }
+
+    fun sendMeta(json: String) {
+        val p = LiveProtocol.encode(LiveProtocol.TYPE_META, seq, sampleRate, channels, null, 0, 0, text = json)
         runCatching { socket.send(DatagramPacket(p, p.size, address, port)) }
     }
 

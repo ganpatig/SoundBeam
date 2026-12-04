@@ -55,7 +55,7 @@ object Engine {
     val eqGains = MutableStateFlow(List(10) { 0f })
     /** AirPlay buffer. 0.7 s is a good balance on home Wi-Fi (was 2 s in 0.2.x). */
     val airplayLatencyMs = MutableStateFlow(DEFAULT_AIRPLAY_LATENCY)
-    const val DEFAULT_AIRPLAY_LATENCY = 700
+    const val DEFAULT_AIRPLAY_LATENCY = 500
 
     /** This phone's name as the user set it (shown to friends in Watch Together). */
     var phoneName: String = android.os.Build.MODEL
@@ -81,7 +81,8 @@ object Engine {
         prefs = ctx.getSharedPreferences("soundbeam", Context.MODE_PRIVATE)
         httpEnabled.value = prefs.getBoolean("http", false)
         saveEnabled.value = prefs.getBoolean("save", false)
-        airplayLatencyMs.value = prefs.getInt("airplayLatencyMs", DEFAULT_AIRPLAY_LATENCY)
+        // 0.4.x stored 700 ms as its default; move those users to the new, quicker default
+        airplayLatencyMs.value = prefs.getInt("airplayLatencyMs", DEFAULT_AIRPLAY_LATENCY).let { if (it == 700) DEFAULT_AIRPLAY_LATENCY else it }
         phoneName = runCatching {
             android.provider.Settings.Global.getString(ctx.contentResolver, "device_name")
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
@@ -171,6 +172,46 @@ object Engine {
     fun volumeFor(id: String) = volumes.value[id] ?: if (id.startsWith("live:")) 100 else 50
 
     fun delayFor(id: String) = delays.value[id] ?: 0
+
+    private val volumePending = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val volumeSenders = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
+    /**
+     * Volume change while a slider is being dragged or a volume key is held: the UI updates at
+     * once, and the speaker gets the newest value at most every 120 ms (speakers choke on more).
+     */
+    fun setVolumeLive(id: String, v: Int) {
+        val vol = v.coerceIn(0, 100)
+        volumes.value = volumes.value + (id to vol)
+        volumePending[id] = vol
+        if (volumeSenders[id]?.isActive == true) return
+        volumeSenders[id] = scope.launch {
+            while (true) {
+                val next = volumePending.remove(id) ?: break
+                session?.output(id)?.setVolume(next)
+                kotlinx.coroutines.delay(120)
+            }
+            writeIntMap("volumes", volumes.value)
+        }
+    }
+
+    /** Speakers that are playing right now (friends' phones excluded). */
+    private fun activeVolumeIds(): List<String> =
+        session?.activeDevices()?.filter { it.protocol != dev.soundbeam.core.Protocol.LIVE }?.map { it.id }.orEmpty()
+
+    /** Average volume of the active speakers, for the system volume slider. */
+    fun masterVolume(): Int {
+        val ids = activeVolumeIds()
+        return if (ids.isEmpty()) 50 else ids.map { volumeFor(it) }.average().toInt()
+    }
+
+    /** Moves every active speaker by [delta] percentage points (volume keys). */
+    fun adjustAllVolumes(delta: Int) {
+        activeVolumeIds().forEach { setVolumeLive(it, volumeFor(it) + delta) }
+    }
+
+    /** Shifts all active speakers so their average becomes [target], keeping their balance. */
+    fun setMasterVolume(target: Int) = adjustAllVolumes(target - masterVolume())
 
     fun setVolume(id: String, v: Int) {
         volumes.value = volumes.value + (id to v)

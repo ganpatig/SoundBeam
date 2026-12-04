@@ -27,6 +27,7 @@ import kotlin.concurrent.thread
 class ReceiverService : Service() {
 
     private var server: AriaServer? = null
+    private var live: dev.soundbeam.receiver.live.LiveServer? = null
     private val player = PcmPlayer()
     private var udp: DatagramSocket? = null
     private var nsd: NsdManager? = null
@@ -69,6 +70,8 @@ class ReceiverService : Service() {
 
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         server = AriaServer(PORT, player, am).also { it.start() }
+        // Low-latency path preferred by the SoundBeam phone app
+        live = runCatching { dev.soundbeam.receiver.live.LiveServer(name).also { it.start() } }.getOrNull()
         thread(isDaemon = true, name = "aria-udp") { udpDiscovery(name) }
         thread(isDaemon = true, name = "aria-stats") {
             while (running) {
@@ -135,6 +138,7 @@ class ReceiverService : Service() {
         running = false
         runCatching { nsdListener?.let { nsd?.unregisterService(it) } }
         runCatching { server?.stop(1000) }
+        live?.stop()
         player.stop()
         udp?.close()
         wifiLock?.let { if (it.isHeld) it.release() }
