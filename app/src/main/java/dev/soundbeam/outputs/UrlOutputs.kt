@@ -33,6 +33,11 @@ class DlnaOutput(device: Device) : Output(device) {
         if (started) Engine.scope.launch { runCatching { Upnp.setVolume(r, percent) } }
     }
 
+    override fun applyVolumeNow(percent: Int) {
+        volume = percent
+        if (started) runCatching { Upnp.setVolume(r, percent) }
+    }
+
     override fun stop() {
         if (started) runCatching { Upnp.stop(r) }
     }
@@ -67,6 +72,11 @@ class SonosOutput(device: Device) : Output(device) {
         if (started) Engine.scope.launch { runCatching { Upnp.setVolume(r, percent) } }
     }
 
+    override fun applyVolumeNow(percent: Int) {
+        volume = percent
+        if (started) runCatching { Upnp.setVolume(r, percent) }
+    }
+
     override fun stop() {
         if (started) runCatching { Upnp.stop(r) }
     }
@@ -88,6 +98,11 @@ class HeosOutput(device: Device) : Output(device) {
     override fun setVolume(percent: Int) {
         volume = percent
         client?.let { c -> Engine.scope.launch { runCatching { c.setVolume(pid, percent) } } }
+    }
+
+    override fun applyVolumeNow(percent: Int) {
+        volume = percent
+        client?.let { c -> runCatching { c.setVolume(pid, percent) } }
     }
 
     override fun stop() {
@@ -124,6 +139,11 @@ class CastOutput(device: Device) : Output(device) {
     override fun setVolume(percent: Int) {
         volume = percent
         client?.let { c -> Engine.scope.launch { runCatching { c.setVolume(percent) } } }
+    }
+
+    override fun applyVolumeNow(percent: Int) {
+        volume = percent
+        client?.let { c -> runCatching { c.setVolume(percent) } }
     }
 
     override fun stop() {

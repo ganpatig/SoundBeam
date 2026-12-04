@@ -178,7 +178,7 @@ object Engine {
 
     /**
      * Volume change while a slider is being dragged or a volume key is held: the UI updates at
-     * once, and the speaker gets the newest value at most every 120 ms (speakers choke on more).
+     * once, and each speaker gets the newest value as soon as it has taken the previous one.
      */
     fun setVolumeLive(id: String, v: Int) {
         val vol = v.coerceIn(0, 100)
@@ -188,8 +188,9 @@ object Engine {
         volumeSenders[id] = scope.launch {
             while (true) {
                 val next = volumePending.remove(id) ?: break
-                session?.output(id)?.setVolume(next)
-                kotlinx.coroutines.delay(120)
+                // In order, one at a time: the next value goes out as soon as the speaker has this one
+                session?.output(id)?.let { o -> runCatching { o.applyVolumeNow(next) } }
+                kotlinx.coroutines.delay(30)
             }
             writeIntMap("volumes", volumes.value)
         }

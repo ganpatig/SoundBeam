@@ -81,6 +81,12 @@ abstract class Output(val device: Device) {
     abstract fun start(env: StreamEnv)
     open fun onPcm(pcm: ShortArray, len: Int) {}
     open fun setVolume(percent: Int) {}
+
+    /**
+     * Sends the volume and returns once the speaker has it, so a caller sending values one after
+     * another can never have an older value overtake a newer one. Called off the main thread.
+     */
+    open fun applyVolumeNow(percent: Int) = setVolume(percent)
     open fun setDelayMs(ms: Int) {}
     open fun onMetadata(np: NowPlaying) {}
     abstract fun stop()

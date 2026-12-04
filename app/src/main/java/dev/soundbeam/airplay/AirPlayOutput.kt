@@ -338,6 +338,11 @@ class AirPlayOutput(device: Device) : Output(device) {
         if (active) Engine.scope.launch { runCatching { sendVolume() } }
     }
 
+    override fun applyVolumeNow(percent: Int) {
+        volume = percent
+        if (active) runCatching { sendVolume() }
+    }
+
     private fun sendVolume() {
         val db = if (volume <= 0) -144.0 else -30.0 + 30.0 * volume / 100.0
         rtsp.request(
