@@ -1,0 +1,48 @@
+<UserControl x:Class="SoundBeam.SoundPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- The window's Sound page: the equalizer and the AirPlay buffer, for everything SoundBeam plays on speakers -->
+    <StackPanel>
+        <Border Style="{StaticResource Card}">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Style="{StaticResource RowIcon}" Text="&#xE9E9;" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Equalizer" />
+                        <TextBlock Style="{StaticResource Caption}" Text="Pick a preset, or drag the bands to make your own" />
+                    </StackPanel>
+                    <ComboBox x:Name="EqPreset" Grid.Column="2" MinWidth="160" Margin="16,0,0,0" SelectionChanged="EqPreset_Changed"
+                              AutomationProperties.Name="Equalizer preset" />
+                    <Button x:Name="ResetBtn" Grid.Column="3" Margin="8,0,0,0" Padding="12,7" Content="Reset" Click="Reset_Click"
+                            ToolTip="Back to flat" />
+                </Grid>
+                <UniformGrid x:Name="EqBands" Rows="1" Columns="10" Margin="38,18,0,4" />
+            </StackPanel>
+        </Border>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="240" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE916;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Smooth playback vs. quick response" />
+                    <TextBlock Style="{StaticResource Caption}"
+                               Text="The AirPlay buffer. Longer rides out Wi-Fi hiccups, shorter answers quicker. Used from the next time you select Play." />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Margin="16,0,0,0" VerticalAlignment="Center">
+                    <Slider x:Name="BufferSlider" Minimum="250" Maximum="4000" SmallChange="100" LargeChange="500" TickFrequency="50"
+                            IsSnapToTickEnabled="True" ValueChanged="Buffer_Changed" AutomationProperties.Name="AirPlay buffer" />
+                    <Grid>
+                        <TextBlock Style="{StaticResource Caption}" Text="Quicker" />
+                        <TextBlock x:Name="BufferText" Style="{StaticResource Caption}" HorizontalAlignment="Center" />
+                        <TextBlock Style="{StaticResource Caption}" Text="Smoother" HorizontalAlignment="Right" />
+                    </Grid>
+                </StackPanel>
+            </Grid>
+        </Border>
+    </StackPanel>
+</UserControl>

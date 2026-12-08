@@ -25,3 +25,19 @@ jobs:
           path: |
             app/build/outputs/apk/debug/*.apk
             receiver/build/outputs/apk/debug/*.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test the Windows app
+        run: dotnet test windows-tests -c Release
+      - name: Build the Windows app (headphone switching and speakers)
+        run: dotnet publish windows -c Release -r win-x64 -o out/SoundBeam-Windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soundbeam-windows
+          path: out/SoundBeam-Windows

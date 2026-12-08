@@ -166,6 +166,13 @@ class ScreenshotTest {
     }
 
     @Test
+    fun s10_headphones() {
+        dev.soundbeam.handoff.HandoffState.demo = dev.soundbeam.handoff.HandoffState.sample()
+        shoot("10-headphones", Tab.HEADPHONES)
+        dev.soundbeam.handoff.HandoffState.demo = null
+    }
+
+    @Test
     fun s9_autoSync() {
         Engine.selected.value = setOf(livingRoom.id, kitchenAp.id)
         Engine.running.value = true

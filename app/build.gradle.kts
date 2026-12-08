@@ -4,17 +4,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// -PplayAppId=... builds for Google Play, under the ID its listing was created with
+val playAppId = project.findProperty("playAppId") as String?
+
 android {
     namespace = "dev.soundbeam"
     compileSdk = 36
 
     defaultConfig {
-        // -PplayAppId=... overrides the ID for a Play listing created with a different package name
-        applicationId = (project.findProperty("playAppId") as String?) ?: "dev.soundbeam"
+        applicationId = playAppId ?: "dev.soundbeam"
         minSdk = 29 // AudioPlaybackCapture requires Android 10
-        targetSdk = 36
-        versionCode = 11
-        versionName = "0.7.0"
+        // GitHub build: 32, the last target allowed to turn Bluetooth off and on, which is how a phone makes headphones
+        // that connect to one device at a time let go (handoff/BtControl). Google Play requires a current target, so its
+        // build leaves those headphones to the user and only moves multipoint ones by itself.
+        targetSdk = if (playAppId != null) 36 else 32
+        versionCode = 12
+        versionName = "0.8.0"
+    }
+    if (playAppId != null) sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+    lint {
+        // The GitHub build targets 32 on purpose (see targetSdk); the Play build targets 36.
+        disable += "ExpiredTargetSdkVersion"
     }
 
     // Release signing: set SOUNDBEAM_KEYSTORE (path) and SOUNDBEAM_KEYSTORE_PASSWORD.

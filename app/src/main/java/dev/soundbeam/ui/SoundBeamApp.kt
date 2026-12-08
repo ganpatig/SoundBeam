@@ -53,11 +53,14 @@ class AppActions(
     val openUrl: (String) -> Unit,
     val startListening: () -> Unit = {},
     val stopListening: () -> Unit = {},
+    /** Starts headphone switching with a [dev.soundbeam.handoff.HopService] action, asking for Bluetooth access first if needed. */
+    val startHandoff: (action: String?) -> Unit = {},
 )
 
 enum class Tab(val label: String, val icon: Int) {
     SPEAKERS("Speakers", R.drawable.ic_speaker),
-    TOGETHER("Together", R.drawable.ic_headphones),
+    HEADPHONES("Headset", R.drawable.ic_headphones), // "Headphones" doesn't fit five tabs on a phone
+    TOGETHER("Together", R.drawable.ic_group),
     SOUND("Sound", R.drawable.ic_tune),
     MORE("More", R.drawable.ic_more),
 }
@@ -66,8 +69,10 @@ const val PROJECT_URL = "https://github.com/ganpatig/SoundBeam"
 const val RELEASES_URL = "https://github.com/ganpatig/SoundBeam/releases/latest"
 
 @Composable
-fun SoundBeamApp(actions: AppActions, initialTab: Tab = Tab.SPEAKERS) {
+fun SoundBeamApp(actions: AppActions, initialTab: Tab = Tab.SPEAKERS, showHeadphones: Int = 0) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
+    // The switching notification or the Quick Settings tile asked for the Headphones tab (counts up each time).
+    LaunchedEffect(showHeadphones) { if (showHeadphones > 0) tab = Tab.HEADPHONES }
     val running by Engine.running.collectAsState()
     val captureExplained by Engine.captureExplained.collectAsState()
     var explainCapture by remember { mutableStateOf(false) }
@@ -107,6 +112,7 @@ fun SoundBeamApp(actions: AppActions, initialTab: Tab = Tab.SPEAKERS) {
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
                 Tab.SPEAKERS -> SpeakersScreen(actions)
+                Tab.HEADPHONES -> HeadphonesScreen(actions)
                 Tab.TOGETHER -> TogetherScreen(actions, onPlay = play)
                 Tab.SOUND -> SoundScreen()
                 Tab.MORE -> MoreScreen(actions)

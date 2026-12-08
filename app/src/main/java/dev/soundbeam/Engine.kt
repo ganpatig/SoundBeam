@@ -58,9 +58,11 @@ object Engine {
     val airplayLatencyMs = MutableStateFlow(DEFAULT_AIRPLAY_LATENCY)
     const val DEFAULT_AIRPLAY_LATENCY = 500
 
-    /** This phone's name as the user set it (shown to friends in Watch Together). */
+    /** This phone's name: the one set in SoundBeam, else the phone's own (shown to friends in Watch Together and to
+     *  your other devices for headphone switching). */
     var phoneName: String = android.os.Build.MODEL
         internal set
+    private var systemName: String = android.os.Build.MODEL
 
     // now playing
     val nowPlaying = MutableStateFlow<NowPlaying?>(null)
@@ -84,9 +86,10 @@ object Engine {
         saveEnabled.value = prefs.getBoolean("save", false)
         // 0.4.x stored 700 ms as its default; move those users to the new, quicker default
         airplayLatencyMs.value = prefs.getInt("airplayLatencyMs", DEFAULT_AIRPLAY_LATENCY).let { if (it == 700) DEFAULT_AIRPLAY_LATENCY else it }
-        phoneName = runCatching {
+        systemName = runCatching {
             android.provider.Settings.Global.getString(ctx.contentResolver, "device_name")
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
+        phoneName = prefs.getString("phoneName", null)?.takeIf { it.isNotBlank() } ?: systemName
         selected.value = prefs.getStringSet("selected", emptySet())!!.toSet()
         volumes.value = readIntMap("volumes")
         delays.value = readIntMap("delays")
@@ -159,6 +162,20 @@ object Engine {
             setSelected(device, true)
         }
     }
+
+    /** Blank: back to the phone's own name. */
+    fun setPhoneName(name: String) {
+        val n = name.trim()
+        phoneName = n.ifEmpty { systemName }
+        prefs.edit().apply { if (n.isEmpty()) remove("phoneName") else putString("phoneName", n) }.apply()
+    }
+
+    /**
+     * Streaming this phone's sound to speakers or TVs right now. That sound is for the speakers, so headphone switching
+     * leaves it alone. A friend's phone in Watch Together doesn't count: the sound here is still yours to hear.
+     */
+    fun speakersPlaying(): Boolean =
+        running.value && session?.activeDevices()?.any { it.protocol != dev.soundbeam.core.Protocol.LIVE } == true
 
     fun markWelcomeSeen() {
         welcomeSeen.value = true

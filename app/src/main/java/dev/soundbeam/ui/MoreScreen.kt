@@ -16,12 +16,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -40,6 +42,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import dev.soundbeam.Engine
+import dev.soundbeam.handoff.HopService
 
 @Composable
 fun MoreScreen(actions: AppActions) {
@@ -51,6 +54,8 @@ fun MoreScreen(actions: AppActions) {
     val urls by Engine.streamUrls.collectAsState()
     val latency by Engine.airplayLatencyMs.collectAsState()
     var lat by remember { mutableFloatStateOf(latency.toFloat()) }
+    var name by remember { mutableStateOf(Engine.phoneName) }
+    var editName by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val version = remember {
         runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
@@ -74,6 +79,14 @@ fun MoreScreen(actions: AppActions) {
                         FilledTonalButton(onClick = actions.openNotificationAccess) { Text("Allow") }
                     }
                 },
+            )
+        }
+
+        Section {
+            SettingRow(
+                title = "This phone's name",
+                body = "$name · how this phone appears on your PC and on friends' phones.",
+                trailing = { TextButton(onClick = { editName = true }) { Text("Change") } },
             )
         }
 
@@ -142,6 +155,7 @@ fun MoreScreen(actions: AppActions) {
                 "have AirPlay, Chromecast, Sonos, HEOS or DLNA speakers (or a smart TV) and an Android phone",
                 "want to play from apps that can't send to those speakers on their own",
                 "want the same music in several rooms at once",
+                "want your Bluetooth headphones to follow you between your phone and your PC",
                 "want a free app with no account, no ads and no subscription",
             )
             Spacer(Modifier.height(8.dp))
@@ -199,6 +213,20 @@ fun MoreScreen(actions: AppActions) {
                 action = "Open download page" to { actions.openUrl(RELEASES_URL) },
             )
             Faq(
+                "How do my headphones switch between devices?",
+                "Set up the Headphones tab with the pair code from SoundBeam on your PC. Whichever device starts " +
+                    "playing takes the headphones, and a call brings them to the phone. Headphones that connect to " +
+                    "two devices at once (dual connection or multipoint) switch fastest. A Bluetooth speaker works the same way: " +
+                    "pick it on the Headset tab.",
+            )
+            Faq(
+                "Does headphone switching use much battery?",
+                "No. Nothing runs until you set it up. Then your devices keep in touch with short Bluetooth signals, " +
+                    "much like Apple's Continuity: rarely while the screen is off and nothing plays, and not at all " +
+                    "for the sound you stream to speakers. On mobile data the internet relay rests while the phone " +
+                    "is idle, so it doesn't keep waking the mobile radio.",
+            )
+            Faq(
                 "Why does Android say SoundBeam is recording my screen?",
                 "Android uses the same permission for capturing screens and capturing sound. SoundBeam only " +
                     "takes the sound, only while streaming, and never sees or saves your screen.",
@@ -214,10 +242,35 @@ fun MoreScreen(actions: AppActions) {
             TextButton(onClick = { actions.openUrl(PROJECT_URL) }) { Text("Updates, source code & feedback") }
         }
     }
+
+    if (editName) NameDialog(name, onDismiss = { editName = false }) { n ->
+        editName = false
+        Engine.setPhoneName(n)
+        name = Engine.phoneName
+        // Headphone switching shows this name on your other devices: tell them now.
+        if (HopService.instance != null) HopService.start(ctx, HopService.ACTION_HELLO)
+    }
 }
 
 @Composable
-private fun Section(content: @Composable () -> Unit) {
+private fun NameDialog(initial: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var v by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("This phone's name") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text("Leave it empty to use the name from Android's settings.")
+                OutlinedTextField(v, { v = it.take(40) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(v) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+internal fun Section(content: @Composable () -> Unit) {
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
@@ -227,7 +280,7 @@ private fun Section(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SettingRow(title: String, body: String, trailing: @Composable () -> Unit) {
+internal fun SettingRow(title: String, body: String, trailing: @Composable () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium)

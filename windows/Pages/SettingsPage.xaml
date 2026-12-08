@@ -1,0 +1,99 @@
+<UserControl x:Class="SoundBeam.SettingsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- The window's Settings page: this PC, starting SoundBeam, and help -->
+    <StackPanel>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE7F8;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="This PC's name" />
+                    <TextBlock Style="{StaticResource Caption}" Text="How this PC appears on your other devices and on speakers" />
+                </StackPanel>
+                <TextBox x:Name="NameBox" Grid.Column="2" Width="220" Margin="16,0,0,0" LostFocus="Name_Commit" KeyDown="Name_Key"
+                         AutomationProperties.Name="PC name" />
+            </Grid>
+        </Border>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE7E8;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Start with Windows" />
+                    <TextBlock Style="{StaticResource Caption}" Text="Keep SoundBeam running in the taskbar corner so switching always works" />
+                </StackPanel>
+                <CheckBox x:Name="StartupToggle" Grid.Column="2" Style="{StaticResource Toggle}" Margin="16,0,0,0" Click="Startup_Click"
+                          AutomationProperties.Name="Start with Windows" />
+            </Grid>
+        </Border>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE968;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Network access" />
+                    <TextBlock x:Name="FirewallCaption" Style="{StaticResource Caption}" Text="Checking Windows Firewall…" />
+                </StackPanel>
+                <Button x:Name="FirewallBtn" Grid.Column="2" Style="{StaticResource Accent}" Margin="16,0,0,0" Content="Allow" Click="Firewall_Click"
+                        Visibility="Collapsed" />
+                <StackPanel x:Name="FirewallOk" Grid.Column="2" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock Style="{StaticResource Icon}" Text="&#xE73E;" Foreground="#FF6CCB5F" Margin="0,0,6,0" />
+                    <TextBlock Text="Allowed" Style="{StaticResource Body}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <TextBlock Text="Help" Style="{StaticResource Section}" />
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8A5;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Activity log" />
+                    <TextBlock Style="{StaticResource Caption}" Text="Helps when a switch or a speaker doesn't work" />
+                </StackPanel>
+                <Button Grid.Column="2" Margin="16,0,0,0" Padding="12,7" Content="Open log" Click="Log_Click" />
+            </Grid>
+        </Border>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE946;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock x:Name="VersionText" Style="{StaticResource RowTitle}" Text="SoundBeam" />
+                    <TextBlock Style="{StaticResource Caption}" Text="Updates, source code and feedback, on GitHub" />
+                </StackPanel>
+                <Button Grid.Column="2" Margin="16,0,0,0" Padding="12,7" Click="Project_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Open" />
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE8A7;" FontSize="12" Margin="8,0,0,0" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </Border>
+        <Border Style="{StaticResource Card}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE711;" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Quit SoundBeam" />
+                    <TextBlock Style="{StaticResource Caption}" Text="Headphones stop switching and speakers stop playing until you start SoundBeam again" />
+                </StackPanel>
+                <Button Grid.Column="2" Margin="16,0,0,0" Padding="12,7" Content="Quit" Click="Quit_Click" />
+            </Grid>
+        </Border>
+    </StackPanel>
+</UserControl>
