@@ -204,15 +204,29 @@ object Upnp {
         .replace("\"", "&quot;").replace("'", "&apos;")
 }
 
-/** Best-effort local IPv4 address of the active network. */
+/**
+ * This phone's IPv4 address on the speakers' network: Wi-Fi or Ethernet first (even while mobile
+ * data is Android's default network), then the phone's own hotspot, then whatever is active.
+ */
 fun localIpAddress(ctx: Context): String? {
     val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    cm.getLinkProperties(cm.activeNetwork)?.linkAddresses
+    fun v4(n: android.net.Network?): String? = n?.let { cm.getLinkProperties(it) }?.linkAddresses
         ?.map { it.address }
         ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-        ?.hostAddress?.let { return it }
-    return NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-        .flatMap { it.inetAddresses.toList() }
-        .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
         ?.hostAddress
+    @Suppress("DEPRECATION")
+    val lan = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList()).filter { n ->
+        cm.getNetworkCapabilities(n)?.let {
+            it.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                it.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+        } == true
+    }
+    lan.firstNotNullOfOrNull { v4(it) }?.let { return it }
+    val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
+    fun firstV4(nifs: List<NetworkInterface>) = nifs.flatMap { it.inetAddresses.toList() }
+        .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
+    // Hotspot / tethering interfaces aren't Android "networks"
+    firstV4(interfaces.filter { n -> listOf("wlan", "ap", "swlan", "eth").any { n.name.startsWith(it) } })?.let { return it }
+    v4(cm.activeNetwork)?.let { return it }
+    return firstV4(interfaces)
 }

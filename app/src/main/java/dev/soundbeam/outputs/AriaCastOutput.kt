@@ -7,7 +7,6 @@ import dev.soundbeam.audio.SAMPLE_RATE
 import dev.soundbeam.core.Device
 import dev.soundbeam.core.NowPlaying
 import dev.soundbeam.core.Output
-import dev.soundbeam.core.OutputState
 import dev.soundbeam.core.StreamEnv
 import org.java_websocket.client.WebSocketClient
 import org.java_websocket.handshake.ServerHandshake
@@ -60,7 +59,7 @@ class AriaCastOutput(device: Device) : Output(device) {
             val j = runCatching { JSONObject(text) }.getOrNull()
             if (j?.optString("status") == "READY" || j?.optString("type") == "handshake") ready.countDown()
         }, onClosed = {
-            if (!stopped) Engine.setOutputState(device.id, OutputState.Failed("receiver closed the connection"))
+            if (!stopped) env.lost(this, "the receiver closed the connection")
             active = false
         })
         if (!a.connectBlocking(5, TimeUnit.SECONDS)) throw IOException("Could not connect to ${device.host}:${device.port}")
@@ -152,6 +151,9 @@ class AriaCastOutput(device: Device) : Output(device) {
         active = false
         listOf(audio, control, meta).forEach { runCatching { it?.close() } }
     }
+
+    override fun abandon() = stop() // closing the sockets is all a stop does here
+
 
     companion object {
         const val OUT_RATE = 48000

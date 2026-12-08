@@ -29,7 +29,8 @@ class CastClient(private val host: String, private val port: Int) {
     @Volatile private var transportId: String? = null
     @Volatile private var sessionId: String? = null
     private var launched = CountDownLatch(1)
-    var onClosed: (() -> Unit)? = null
+    /** Called once when the connection ends without [stop]/[close], with the reason. */
+    var onClosed: ((String) -> Unit)? = null
 
     fun connect() {
         // Cast devices present self-signed certificates; trust is established by being on the LAN.
@@ -44,6 +45,8 @@ class CastClient(private val host: String, private val port: Int) {
         raw.connect(InetSocketAddress(host, port), 5000)
         socket = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
         socket.startHandshake()
+        // Heartbeats flow every 5 s; 20 s of silence means the Chromecast is gone (Wi-Fi lost)
+        socket.soTimeout = 20_000
         out = socket.getOutputStream()
         running = true
         thread(isDaemon = true, name = "cast-read") { readLoop() }
@@ -87,6 +90,12 @@ class CastClient(private val host: String, private val port: Int) {
             JSONObject().put("type", "SET_VOLUME").put("requestId", requestId.getAndIncrement())
                 .put("volume", JSONObject().put("level", percent.coerceIn(0, 100) / 100.0)),
         )
+    }
+
+    /** Closes the connection without telling the Chromecast to stop (it is unreachable, or being reconnected). */
+    fun close() {
+        running = false
+        runCatching { socket.close() }
     }
 
     fun stop() {
@@ -143,7 +152,7 @@ class CastClient(private val host: String, private val port: Int) {
         } finally {
             if (running) {
                 running = false
-                onClosed?.invoke()
+                onClosed?.invoke("the Chromecast stopped answering")
             }
         }
     }
@@ -165,7 +174,7 @@ class CastClient(private val host: String, private val port: Int) {
             "CLOSE" -> if (source == transportId) { transportId = null }
             "LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST" -> if (ns == NS_MEDIA) {
                 running = false
-                onClosed?.invoke()
+                onClosed?.invoke("the Chromecast couldn't play the stream")
             }
         }
     }

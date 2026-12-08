@@ -87,6 +87,13 @@ class LiveOutput(device: Device) : Output(device) {
         s.sendMeta(j.toString())
     }
 
+    override fun abandon() {
+        stopped = true
+        queue.clear()
+        sender?.close()
+        sender = null
+    }
+
     override fun stop() {
         stopped = true
         queue.clear()

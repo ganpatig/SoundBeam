@@ -273,6 +273,7 @@ private fun ShareSide(actions: AppActions, onPlay: () -> Unit) {
                         !on -> "Ready to listen"
                         !running -> "Will hear your sound when you press Start"
                         state is OutputState.Failed -> "Couldn't connect: ${state.reason}"
+                        state is OutputState.Reconnecting -> "Reconnecting… (${state.reason})"
                         else -> "Hearing your sound"
                     },
                     style = MaterialTheme.typography.bodySmall,

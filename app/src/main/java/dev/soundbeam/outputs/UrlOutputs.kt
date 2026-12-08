@@ -3,19 +3,56 @@ package dev.soundbeam.outputs
 import dev.soundbeam.Engine
 import dev.soundbeam.core.Device
 import dev.soundbeam.core.Output
-import dev.soundbeam.core.OutputState
 import dev.soundbeam.core.StreamEnv
 import dev.soundbeam.net.CastClient
 import dev.soundbeam.net.HeosClient
 import dev.soundbeam.net.Upnp
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import kotlin.concurrent.thread
+
+/**
+ * Notices a speaker that went away (switched off, carried out of range) by checking every 5 s
+ * that it still accepts a connection. A speaker paused with its own buttons still does, so
+ * SoundBeam never restarts music the user paused on the speaker.
+ */
+internal class SpeakerProbe(private val host: String, private val port: Int, private val onGone: () -> Unit) {
+    @Volatile private var running = false
+
+    fun start() {
+        if (port <= 0) return
+        running = true
+        thread(isDaemon = true, name = "speaker-probe") {
+            var misses = 0
+            while (running) {
+                try { Thread.sleep(5000) } catch (_: InterruptedException) { break }
+                if (!running) break
+                val ok = runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 2000) } }.isSuccess
+                misses = if (ok) 0 else misses + 1
+                if (misses >= 3 && running) {
+                    running = false
+                    onGone()
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+    }
+}
+
+private fun portOf(url: String): Int = runCatching { URL(url).let { if (it.port > 0) it.port else it.defaultPort } }.getOrDefault(0)
 
 /** Plain DLNA / UPnP renderer: pulls the lossless WAV stream. */
 class DlnaOutput(device: Device) : Output(device) {
     private val r = device.renderer ?: throw IllegalArgumentException("No UPnP description")
     @Volatile private var started = false
     private var volume = -1
+    private var probe: SpeakerProbe? = null
 
     override fun start(env: StreamEnv) {
         val np = Engine.nowPlaying.value
@@ -26,6 +63,7 @@ class DlnaOutput(device: Device) : Output(device) {
         Upnp.setUriAndPlay(r, env.wavUrl, meta)
         started = true
         if (volume >= 0) runCatching { Upnp.setVolume(r, volume) }
+        probe = SpeakerProbe(device.host, portOf(r.avTransportUrl)) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
     }
 
     override fun setVolume(percent: Int) {
@@ -39,7 +77,13 @@ class DlnaOutput(device: Device) : Output(device) {
     }
 
     override fun stop() {
+        probe?.stop()
         if (started) runCatching { Upnp.stop(r) }
+    }
+
+    override fun abandon() {
+        probe?.stop()
+        started = false
     }
 }
 
@@ -51,6 +95,7 @@ class SonosOutput(device: Device) : Output(device) {
     private val r = device.renderer ?: throw IllegalArgumentException("No UPnP description")
     @Volatile private var started = false
     private var volume = -1
+    private var probe: SpeakerProbe? = null
 
     override fun start(env: StreamEnv) {
         val uri = env.aacUrl.replaceFirst("http://", "x-rincon-mp3radio://")
@@ -65,6 +110,7 @@ class SonosOutput(device: Device) : Output(device) {
         }
         started = true
         if (volume >= 0) runCatching { Upnp.setVolume(r, volume) }
+        probe = SpeakerProbe(device.host, portOf(r.avTransportUrl)) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
     }
 
     override fun setVolume(percent: Int) {
@@ -78,7 +124,13 @@ class SonosOutput(device: Device) : Output(device) {
     }
 
     override fun stop() {
+        probe?.stop()
         if (started) runCatching { Upnp.stop(r) }
+    }
+
+    override fun abandon() {
+        probe?.stop()
+        started = false
     }
 }
 
@@ -87,12 +139,14 @@ class HeosOutput(device: Device) : Output(device) {
     private val pid = device.txt["pid"]?.toLongOrNull() ?: throw IllegalArgumentException("No HEOS player id")
     private var client: HeosClient? = null
     private var volume = -1
+    private var probe: SpeakerProbe? = null
 
     override fun start(env: StreamEnv) {
         val c = HeosClient(device.host).connect()
         client = c
         c.playStream(pid, env.aacUrl)
         if (volume >= 0) runCatching { c.setVolume(pid, volume) }
+        probe = SpeakerProbe(device.host, HeosClient.PORT) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
     }
 
     override fun setVolume(percent: Int) {
@@ -106,10 +160,17 @@ class HeosOutput(device: Device) : Output(device) {
     }
 
     override fun stop() {
+        probe?.stop()
         client?.let { c ->
             runCatching { c.stop(pid) }
             c.close()
         }
+        client = null
+    }
+
+    override fun abandon() {
+        probe?.stop()
+        client?.close()
         client = null
     }
 }
@@ -122,8 +183,8 @@ class CastOutput(device: Device) : Output(device) {
 
     override fun start(env: StreamEnv) {
         val c = CastClient(device.host, device.port)
-        c.onClosed = {
-            if (!stopping) Engine.setOutputState(device.id, OutputState.Failed("disconnected by the Chromecast"))
+        c.onClosed = { why ->
+            if (!stopping) env.lost(this, why)
         }
         c.connect()
         client = c
@@ -149,6 +210,12 @@ class CastOutput(device: Device) : Output(device) {
     override fun stop() {
         stopping = true
         client?.stop()
+        client = null
+    }
+
+    override fun abandon() {
+        stopping = true
+        client?.close()
         client = null
     }
 }

@@ -60,6 +60,8 @@ sealed class OutputState(val label: String) {
     object Connecting : OutputState("Connecting…")
     object Playing : OutputState("Playing")
     class WaitingForPin(val deviceName: String) : OutputState("Waiting for PIN")
+    /** Was playing, then dropped out (Wi-Fi lost, out of range); SoundBeam keeps trying. */
+    class Reconnecting(val reason: String) : OutputState("Reconnecting…")
     class Failed(val reason: String) : OutputState("Failed: $reason")
 }
 
@@ -71,6 +73,9 @@ interface StreamEnv {
     val aacUrl get() = "http://$localIp:$httpPort/stream.aac"
     fun artworkUrl(): String?
     val airplay: dev.soundbeam.airplay.AirPlayMaster
+
+    /** An output reports that its speaker stopped answering; the session reconnects it. */
+    fun lost(output: Output, reason: String) {}
 }
 
 /**
@@ -90,4 +95,10 @@ abstract class Output(val device: Device) {
     open fun setDelayMs(ms: Int) {}
     open fun onMetadata(np: NowPlaying) {}
     abstract fun stop()
+
+    /**
+     * Lets go of the connection without telling the speaker (it is unreachable, or a fresh
+     * connection is about to replace this one). Must not block and must not send "stop".
+     */
+    open fun abandon() {}
 }

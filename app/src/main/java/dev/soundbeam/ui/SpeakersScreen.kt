@@ -305,6 +305,7 @@ private fun StatusLine(g: SpeakerGroup, isOn: Boolean, running: Boolean, state: 
         !running -> "Will play when you press Play" to false
         state is OutputState.Failed -> "Couldn't connect – tap ⋮ for details" to true
         state is OutputState.WaitingForPin -> "Enter the code shown on the TV" to false
+        state is OutputState.Reconnecting -> "Reconnecting… (${state.reason})" to false
         state is OutputState.Playing -> "Playing" to false
         else -> "Connecting…" to false
     }

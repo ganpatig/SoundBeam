@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -234,7 +235,8 @@ object Engine {
     }
 
     fun setOutputState(id: String, state: OutputState?) {
-        outputStates.value = if (state == null) outputStates.value - id else outputStates.value + (id to state)
+        // Atomic: speakers reconnecting at the same moment must not overwrite each other's state
+        outputStates.update { if (state == null) it - id else it + (id to state) }
     }
 
     // ------------------------------------------------------------------------------ settings

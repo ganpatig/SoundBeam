@@ -22,8 +22,10 @@ import kotlin.concurrent.thread
  * One AirPlay receiver. AirPlay 2 receivers are paired (transient, or PIN for Apple TV),
  * the control channel is encrypted and audio packets are ChaCha20-Poly1305 sealed.
  * AirPlay 1 (RAOP) receivers get the classic ANNOUNCE/SETUP/RECORD flow with unencrypted ALAC.
+ *
+ * [interactive] is false for automatic reconnects: those never pop up a PIN request.
  */
-class AirPlayOutput(device: Device) : Output(device) {
+class AirPlayOutput(device: Device, private val interactive: Boolean = true) : Output(device) {
 
     private var v2 = device.protocol == Protocol.AIRPLAY2
     private var step = "connect"
@@ -52,9 +54,15 @@ class AirPlayOutput(device: Device) : Output(device) {
         this.master = env.airplay
         address = InetAddress.getByName(device.host)
         val raopPort = device.txt["raopport"]?.toIntOrNull()
+        if (v2 && raopPort != null && device.id in needsV1) {
+            // Needed classic AirPlay last time: go straight there, so reconnecting takes a moment
+            // instead of waiting for the AirPlay 2 attempt to time out again
+            v2 = false
+            fallback = true
+        }
 
         if (!v2) {
-            runStep { connect(device.port); startV1() }
+            runStep { connect(if (fallback) raopPort ?: device.port else device.port); startV1() }
         } else {
             try {
                 runStep { connect(device.port); startV2() }
@@ -68,6 +76,7 @@ class AirPlayOutput(device: Device) : Output(device) {
                 fallback = true
                 try {
                     runStep { connect(raopPort); startV1() }
+                    needsV1 += device.id
                 } catch (e2: Exception) {
                     throw IOException("AirPlay 2 ($first), AirPlay 1 (${e2.message})")
                 }
@@ -78,7 +87,7 @@ class AirPlayOutput(device: Device) : Output(device) {
         master.activate(this)
         active = true
         Engine.setOutputState(device.id, OutputState.Playing)
-        if (v2) startFeedbackLoop()
+        startKeepAlive()
         Engine.nowPlaying.value?.let { onMetadata(it) }
     }
 
@@ -210,6 +219,7 @@ class AirPlayOutput(device: Device) : Output(device) {
     private fun pinPairAndVerify(identity: PairingIdentity): ByteArray {
         var accessory = Engine.airplayPairing(device.id)
         if (accessory == null) {
+            if (!interactive) throw PairingException("needs the code from the TV again", needsPin = true)
             Pairing.pinStart(rtsp)
             Engine.setOutputState(device.id, OutputState.WaitingForPin(device.name))
             val pin = Engine.awaitPin(device) ?: throw IOException("Pairing cancelled")
@@ -225,15 +235,20 @@ class AirPlayOutput(device: Device) : Output(device) {
         }
     }
 
-    private fun startFeedbackLoop() {
-        thread(isDaemon = true, name = "airplay-feedback") {
+    /**
+     * Every 2 s, as iOS does: AirPlay 2 gets POST /feedback, AirPlay 1 an OPTIONS request.
+     * Keeps the receiver's session alive and notices quickly when the speaker stops answering.
+     */
+    private fun startKeepAlive() {
+        val env = env
+        thread(isDaemon = true, name = "airplay-keepalive") {
             while (!stopped) {
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
                 if (stopped) break
                 try {
-                    rtsp.request("POST", "/feedback")
+                    if (v2) rtsp.request("POST", "/feedback") else rtsp.request("OPTIONS", "*")
                 } catch (e: Exception) {
-                    if (!stopped) Engine.setOutputState(device.id, OutputState.Failed("connection lost"))
+                    if (!stopped) env.lost(this, "the speaker stopped answering")
                     break
                 }
             }
@@ -396,6 +411,14 @@ class AirPlayOutput(device: Device) : Output(device) {
         return out.toByteArray()
     }
 
+    override fun abandon() {
+        stopped = true
+        active = false
+        if (::master.isInitialized) master.deactivate(this)
+        if (::rtsp.isInitialized) rtsp.close()
+        dataSocket?.close()
+    }
+
     override fun stop() {
         stopped = true
         active = false
@@ -411,6 +434,8 @@ class AirPlayOutput(device: Device) : Output(device) {
     }
 
     companion object {
+        /** AirPlay 2 speakers that only worked over AirPlay 1 (e.g. Sonos Move 2), this run. */
+        private val needsV1: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         private const val PLIST = "application/x-apple-binary-plist"
         private const val FLAG_PIN = 1L shl 3
         private const val FLAG_PASSWORD = 1L shl 7

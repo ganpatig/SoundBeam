@@ -146,6 +146,11 @@ private fun PlayBar(running: Boolean, onPlay: () -> Unit, onStop: () -> Unit) {
     val via by Engine.via.collectAsState()
     val http by Engine.httpEnabled.collectAsState()
     val save by Engine.saveEnabled.collectAsState()
+    val states by Engine.outputStates.collectAsState()
+    // Every chosen speaker dropped out (Wi-Fi lost): say so instead of "Streaming to"
+    val reconnecting = running && states.filterKeys { it in selected }.values.let { s ->
+        s.isNotEmpty() && s.all { it is dev.soundbeam.core.OutputState.Reconnecting }
+    }
     val names = remember(devices, via, selected) {
         Speakers.group(devices, via).filter { g -> g.options.any { it.id in selected } }.map { it.name }
     }
@@ -167,6 +172,7 @@ private fun PlayBar(running: Boolean, onPlay: () -> Unit, onStop: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         when {
+                            reconnecting -> "Reconnecting to"
                             running -> "Streaming to"
                             names.isEmpty() && !extras -> "Nothing chosen yet"
                             else -> "Ready to play on"

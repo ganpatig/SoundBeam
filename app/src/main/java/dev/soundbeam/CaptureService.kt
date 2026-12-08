@@ -20,7 +20,11 @@ import android.os.IBinder
 import android.os.Looper
 import dev.soundbeam.audio.CHANNELS
 import dev.soundbeam.audio.SAMPLE_RATE
+import dev.soundbeam.core.OutputState
+import dev.soundbeam.core.Speakers
 import dev.soundbeam.core.StreamSession
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -35,6 +39,9 @@ class CaptureService : Service() {
     private var thread: Thread? = null
     @Volatile private var running = false
     private var volumeKeys: VolumeKeys? = null
+    private var notificationJob: Job? = null
+    private var shownText: Pair<String, String>? = null
+    private val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,7 +61,9 @@ class CaptureService : Service() {
     @Suppress("DEPRECATION")
     private fun start(intent: Intent) {
         if (running) return
-        startForeground(NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        shownText = null
+        startForeground(NOTIF_ID, buildNotification(TITLE, DEFAULT_TEXT), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        notificationManager().cancel(NOTIF_STOPPED_ID)
 
         val code = intent.getIntExtra(EXTRA_CODE, 0)
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -99,10 +108,12 @@ class CaptureService : Service() {
                 .build()
             record = rec
 
-            val session = StreamSession(applicationContext)
+            // If the speakers are out of reach for five minutes, streaming ends by itself
+            val session = StreamSession(applicationContext, onGiveUp = { main.post { giveUp() } })
             session.start()
             Engine.session = session
             volumeKeys = VolumeKeys(this).also { it.start() }
+            notificationJob = Engine.scope.launch { Engine.outputStates.collect { updateNotification(it) } }
             running = true
             Engine.running.value = true
             if (Engine.selected.value.isEmpty() && !Engine.httpEnabled.value && !Engine.saveEnabled.value) {
@@ -160,6 +171,8 @@ class CaptureService : Service() {
 
         volumeKeys?.stop()
         volumeKeys = null
+        notificationJob?.cancel()
+        notificationJob = null
         Engine.session?.let { s ->
             Engine.session = null
             runCatching { s.stop() }
@@ -170,8 +183,63 @@ class CaptureService : Service() {
         stopSelf()
     }
 
-    private fun buildNotification(): Notification {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    /** Speakers out of reach for five minutes: stop, so the screen-cast icon goes away, and say why. */
+    private fun giveUp() {
+        if (!running) return
+        shutdown()
+        Engine.status.value = "SoundBeam stopped: your speakers were out of reach for 5 minutes"
+        val open = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val nm = notificationManager()
+        nm.createNotificationChannel(NotificationChannel(ALERT_CHANNEL_ID, "Stopped streaming", NotificationManager.IMPORTANCE_LOW))
+        nm.notify(
+            NOTIF_STOPPED_ID,
+            Notification.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("SoundBeam stopped")
+                .setContentText("Your speakers were out of reach for 5 minutes. Tap to start again.")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
+    /** Keeps the notification telling the truth: playing, partly reconnecting, or waiting for the speakers. */
+    @Synchronized // never re-posts the notification while (or after) streaming stops
+    private fun updateNotification(states: Map<String, OutputState>) {
+        val session = Engine.session ?: return
+        if (!running) return
+        val groupNames = Speakers.group(Engine.devices.value, Engine.via.value)
+            .flatMap { g -> g.options.map { it.id to g.name } }.toMap()
+        val names = session.activeDevices().associate { it.id to (groupNames[it.id] ?: it.name) }
+        fun named(kind: (OutputState) -> Boolean) = states.filter { (id, st) -> id in names && kind(st) }.keys.map { names.getValue(it) }.distinct()
+        val playing = named { it is OutputState.Playing }
+        val reconnecting = named { it is OutputState.Reconnecting }
+        val text = when {
+            reconnecting.isNotEmpty() && playing.isEmpty() ->
+                "Reconnecting to ${list(reconnecting)}…" to
+                    "Your music is paused until they're back. If they aren't back within 5 minutes, SoundBeam stops."
+            reconnecting.isNotEmpty() -> TITLE to "Playing on ${list(playing)} · reconnecting to ${list(reconnecting)}"
+            playing.isNotEmpty() -> TITLE to "Playing on ${list(playing)}"
+            else -> TITLE to DEFAULT_TEXT
+        }
+        if (text == shownText) return
+        shownText = text
+        notificationManager().notify(NOTIF_ID, buildNotification(text.first, text.second))
+    }
+
+    private fun list(names: List<String>) = when (names.size) {
+        1 -> names[0]
+        2 -> "${names[0]} and ${names[1]}"
+        else -> "${names[0]} and ${names.size - 1} more"
+    }
+
+    private fun notificationManager() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    private fun buildNotification(title: String, text: String): Notification {
+        val nm = notificationManager()
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "Streaming", NotificationManager.IMPORTANCE_LOW),
         )
@@ -185,11 +253,13 @@ class CaptureService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("SoundBeam is streaming")
-            .setContentText("Sending this device's audio to your receivers")
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 
@@ -199,6 +269,10 @@ class CaptureService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val CHANNEL_ID = "streaming"
+        private const val ALERT_CHANNEL_ID = "stopped"
         private const val NOTIF_ID = 1
+        private const val NOTIF_STOPPED_ID = 2
+        private const val TITLE = "SoundBeam is streaming"
+        private const val DEFAULT_TEXT = "Sending this device's audio to your speakers"
     }
 }

@@ -184,6 +184,14 @@ fun MoreScreen(actions: AppActions) {
                     "try another one. Restarting the speaker also helps more often than you'd think.",
             )
             Faq(
+                "What happens if my Wi-Fi drops?",
+                "The same as AirPlay on an iPhone. If a speaker stops answering, SoundBeam reconnects it by " +
+                    "itself. If all of them are gone, your music pauses instead of playing on unheard. Back " +
+                    "within half a minute: the music carries on by itself. Back later: the speakers reconnect " +
+                    "and you press play. Not back within 5 minutes: SoundBeam stops, and Android's screen-" +
+                    "sharing icon goes away.",
+            )
+            Faq(
                 "Use a Fire TV or Android TV as a speaker",
                 "Install the free SoundBeam Receiver app on the TV (download SoundBeam-Receiver from the " +
                     "releases page, e.g. with the Downloader app). Open it once – after that it starts by itself " +

@@ -64,7 +64,9 @@ class NowPlayingListener : NotificationListenerService() {
         Engine.mediaController = null
     }
 
-    private fun pick(list: List<MediaController>) {
+    private fun pick(all: List<MediaController>) {
+        // Never follow SoundBeam's own session (the one that takes the volume keys while streaming)
+        val list = all.filter { it.packageName != packageName }
         val playing = list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
             ?: list.firstOrNull { it.packageName == current?.packageName }
             ?: list.firstOrNull()
