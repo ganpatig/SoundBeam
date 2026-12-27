@@ -40,34 +40,29 @@ class AriaCastOutput(device: Device) : Output(device) {
     private var audio: Ws? = null
     private var control: Ws? = null
     private var meta: Ws? = null
-    private lateinit var env: StreamEnv
 
     private val resampler = Resampler(SAMPLE_RATE, OUT_RATE)
     private val frame = ByteArray(FRAME_BYTES)
     private var framePos = 0
     private val queue = ArrayBlockingQueue<Frame>(400)
-    @Volatile private var delayMs = 0
     @Volatile private var active = false
-    @Volatile private var stopped = false
-    private var volume = -1
     private val isMusicPlatform get() = device.txt["platform"]?.contains("Music", ignoreCase = true) == true
 
     override fun start(env: StreamEnv) {
-        this.env = env
         val ready = CountDownLatch(1)
-        val a = Ws(URI("$base/audio"), onText = { text ->
+        val a: Ws = Ws(URI("$base/audio"), onText = { text ->
             val j = runCatching { JSONObject(text) }.getOrNull()
             if (j?.optString("status") == "READY" || j?.optString("type") == "handshake") ready.countDown()
         }, onClosed = {
-            if (!stopped) env.lost(this, "the receiver closed the connection")
+            if (active && !stopping) env.lost(this, "the receiver closed the connection")
             active = false
         })
+        audio = a
         if (!a.connectBlocking(5, TimeUnit.SECONDS)) throw IOException("Could not connect to ${device.host}:${device.port}")
         if (!ready.await(3, TimeUnit.SECONDS)) {
             a.close()
             throw IOException("Receiver did not send READY (it may already be busy)")
         }
-        audio = a
         active = true
         thread(isDaemon = true, name = "ariacast-send") { sendLoop() }
 
@@ -78,8 +73,6 @@ class AriaCastOutput(device: Device) : Output(device) {
         meta = runCatching {
             Ws(URI("$base/metadata"), onText = {}, onClosed = {}).also { it.connectBlocking(3, TimeUnit.SECONDS) }
         }.getOrNull()
-        if (volume >= 0) sendVolume()
-        Engine.nowPlaying.value?.let { onMetadata(it) }
     }
 
     override fun onPcm(pcm: ShortArray, len: Int) {
@@ -100,7 +93,7 @@ class AriaCastOutput(device: Device) : Output(device) {
     }
 
     private fun sendLoop() {
-        while (!stopped) {
+        while (!stopping) {
             val f = try { queue.poll(1, TimeUnit.SECONDS) } catch (_: InterruptedException) { break } ?: continue
             val wait = f.at + delayMs - SystemClock.elapsedRealtime()
             if (wait > 0) try { Thread.sleep(minOf(wait, 10_000)) } catch (_: InterruptedException) { break }
@@ -115,21 +108,9 @@ class AriaCastOutput(device: Device) : Output(device) {
         if (action.isNotEmpty()) Engine.mediaCommand(action, j.optLong("position_ms", -1))
     }
 
-    override fun setDelayMs(ms: Int) {
-        delayMs = ms
-    }
-
-    override fun setVolume(percent: Int) {
-        volume = percent
-        if (active) sendVolume()
-    }
-
-    private fun sendVolume() {
+    override fun applyVolume(percent: Int) {
         if (isMusicPlatform) return
-        val c = control ?: return
-        runCatching {
-            c.send(JSONObject().put("command", "volume").put("value", volume).toString())
-        }
+        control?.send(JSONObject().put("command", "volume").put("value", percent).toString())
     }
 
     override fun onMetadata(np: NowPlaying) {
@@ -139,21 +120,17 @@ class AriaCastOutput(device: Device) : Output(device) {
             .put("title", np.title ?: JSONObject.NULL)
             .put("artist", np.artist ?: JSONObject.NULL)
             .put("album", np.album ?: JSONObject.NULL)
-            .put("artworkUrl", env.artworkUrl() ?: JSONObject.NULL)
+            .put("artworkUrl", env.artworkUrlFor(device.host) ?: JSONObject.NULL)
             .put("durationMs", np.durationMs)
             .put("positionMs", np.currentPositionMs(SystemClock.elapsedRealtime()))
             .put("isPlaying", np.playing)
         runCatching { m.send(JSONObject().put("type", "update").put("data", data).toString()) }
     }
 
-    override fun stop() {
-        stopped = true
+    override fun stop(tell: Boolean) {
         active = false
-        listOf(audio, control, meta).forEach { runCatching { it?.close() } }
+        listOf(audio, control, meta).forEach { runCatching { it?.close() } } // that ends playing there
     }
-
-    override fun abandon() = stop() // closing the sockets is all a stop does here
-
 
     companion object {
         const val OUT_RATE = 48000

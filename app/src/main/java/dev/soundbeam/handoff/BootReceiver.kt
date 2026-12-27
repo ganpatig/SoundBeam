@@ -4,10 +4,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Starts headphone switching after a restart or an update, if it was set up (nothing runs otherwise). */
+/** Your devices stay together after a restart or an update, if there's a pair code. Nothing runs otherwise. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        if (i.action != Intent.ACTION_BOOT_COMPLETED && i.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        if (HopService.isSetUp(c)) HopService.start(c)
+        if (i.action == Intent.ACTION_BOOT_COMPLETED || i.action == Intent.ACTION_MY_PACKAGE_REPLACED) HopService.start(c)
     }
 }

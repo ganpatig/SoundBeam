@@ -1,4 +1,9 @@
 <resources>
     <style name="Theme.SoundBeam" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.SoundBeam.Sheet" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
     <color name="ic_background">#0067C0</color>
 </resources>

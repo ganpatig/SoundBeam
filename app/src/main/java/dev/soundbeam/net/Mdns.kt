@@ -26,7 +26,7 @@ object Mdns {
     private val GROUP: InetAddress = InetAddress.getByName("224.0.0.251")
     private const val PORT = 5353
 
-    private class Collected {
+    private class Collected(/** Something answered: what's known so far. */ val news: () -> Unit) {
         val ptr = HashMap<String, MutableSet<String>>()            // type -> instance full names
         val srv = HashMap<String, Pair<String, Int>>()             // instance -> (target, port)
         val txt = HashMap<String, Map<String, String>>()           // instance -> txt
@@ -34,11 +34,13 @@ object Mdns {
         val source = HashMap<String, String>()                     // instance -> responder ip
     }
 
-    suspend fun browse(ctx: Context, types: List<String>, timeoutMs: Long = 3000): List<MdnsService> =
+    /** @param each told of everything known so far, whenever something new has answered */
+    suspend fun browse(ctx: Context, types: List<String>, timeoutMs: Long = 3000, each: (List<MdnsService>) -> Unit = {}): List<MdnsService> =
         withContext(Dispatchers.IO) {
             val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             val lock = wifi.createMulticastLock("soundbeam-mdns").apply { setReferenceCounted(false); acquire() }
-            val c = Collected()
+            lateinit var c: Collected
+            c = Collected { each(assemble(c, types)) }
             try {
                 val sock = MulticastSocket(null)
                 sock.reuseAddress = true
@@ -115,14 +117,17 @@ object Mdns {
         val end = System.currentTimeMillis() + durationMs
         val buf = ByteArray(9000)
         while (System.currentTimeMillis() < end) {
+            var new = false
             for (s in socks) {
                 try {
                     val p = DatagramPacket(buf, buf.size)
                     s.receive(p)
                     runCatching { parse(buf.copyOf(p.length), p.address.hostAddress ?: "", c) }
+                    new = true
                 } catch (_: SocketTimeoutException) {
                 }
             }
+            if (new) c.news()
         }
     }
 

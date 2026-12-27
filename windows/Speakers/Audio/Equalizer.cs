@@ -45,6 +45,9 @@ public sealed class Equalizer(int rate)
     private volatile Band[] _bands = [];
     private volatile float _preamp = 1f;
 
+    /// <summary>What was <see cref="Set"/> last: another list each time.</summary>
+    public IReadOnlyList<float> Gains { get; private set; } = [];
+
     /// <summary>Gains in dB, one per band in <see cref="Freqs"/>. Safe to call while audio runs.</summary>
     public void Set(IReadOnlyList<float> gainsDb)
     {
@@ -63,6 +66,7 @@ public sealed class Equalizer(int rate)
         }
         _preamp = (float)Math.Pow(10, -(maxBoost / 2) / 20);
         _bands = bands.ToArray();
+        Gains = gainsDb.ToArray();
     }
 
     /// <summary>Filters interleaved stereo in place.</summary>

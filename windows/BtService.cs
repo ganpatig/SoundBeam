@@ -30,6 +30,48 @@ public static class BtService
     [DllImport("bthprops.cpl")] static extern int BluetoothEnumerateInstalledServices(IntPtr radio, ref DEVICE_INFO info, ref int count, [Out] Guid[]? guids);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct SEARCH_PARAMS
+    {
+        public int dwSize, fReturnAuthenticated, fReturnRemembered, fReturnUnknown, fReturnConnected, fIssueInquiry;
+        public byte cTimeoutMultiplier;
+        public IntPtr hRadio;
+    }
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstDevice(ref SEARCH_PARAMS p, ref DEVICE_INFO info);
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern bool BluetoothFindNextDevice(IntPtr find, ref DEVICE_INFO info);
+    [DllImport("bthprops.cpl")] static extern bool BluetoothFindDeviceClose(IntPtr find);
+
+    /// <summary>
+    /// The Bluetooth devices paired with this PC, as Settings > Bluetooth &amp; devices lists them (classic Bluetooth):
+    /// address, name and class of device. Read from Windows' records, without searching the air.
+    /// </summary>
+    public static List<(string Mac, string Name, uint ClassOfDevice)> Paired()
+    {
+        var res = new List<(string, string, uint)>();
+        var p = new SEARCH_PARAMS { dwSize = Marshal.SizeOf<SEARCH_PARAMS>(), fReturnAuthenticated = 1, fReturnRemembered = 1 };
+        var info = new DEVICE_INFO { dwSize = Marshal.SizeOf<DEVICE_INFO>() };
+        var find = BluetoothFindFirstDevice(ref p, ref info);
+        if (find == IntPtr.Zero) return res; // Bluetooth off, or nothing paired
+        try
+        {
+            do res.Add((MacOf(info.Address), info.szName ?? "", info.ulClassofDevice));
+            while (BluetoothFindNextDevice(find, ref info));
+        }
+        finally { BluetoothFindDeviceClose(find); }
+        return res;
+    }
+
+    /// <summary>
+    /// The device class says audio: headphones, headsets, speakers, car and hi-fi audio (major class audio/video).
+    /// Phones, computers, keyboards and mice have other classes; Bluetooth LE-only devices have none.
+    /// </summary>
+    internal static bool IsAudio(uint classOfDevice) => ((classOfDevice >> 8) & 0x1F) == 0x04;
+
+    /// <summary>Audio that's worn: a headset, hands-free or headphones (minor class 1, 2 or 6; a loudspeaker is 5).</summary>
+    internal static bool IsWorn(uint classOfDevice) => IsAudio(classOfDevice) && ((classOfDevice >> 2) & 0x3F) is 1 or 2 or 6;
+
+    internal static string MacOf(ulong address) => (address & 0xFFFF_FFFF_FFFF).ToString("X12");
+
     static T WithDevice<T>(string mac, Func<IntPtr, DEVICE_INFO, T> f, T fail)
     {
         var fp = new FIND_RADIO_PARAMS { dwSize = Marshal.SizeOf<FIND_RADIO_PARAMS>() };

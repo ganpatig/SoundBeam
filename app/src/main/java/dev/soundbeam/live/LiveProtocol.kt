@@ -13,13 +13,13 @@ import java.nio.ByteOrder
 /**
  * "SoundBeam Live": a deliberately minimal low-latency protocol for Watch Together.
  *
- * Raw 16-bit PCM in small UDP packets (256 frames ≈ 5.8 ms at 44.1 kHz), no codec, no TCP,
- * no retransmission. The receiver keeps a tiny adaptive jitter buffer (~40 ms). Over Wi-Fi or a
- * phone hotspot this adds well under 0.1 s, versus 1–3 s for AirPlay/Cast/DLNA buffering.
+ * Raw 16-bit PCM in small UDP packets (up to 256 frames, about 5 ms), no codec, no TCP, no retransmission.
+ * The receiver keeps only what the network needs in reserve ([LiveBuffer], about 20 ms), versus the 1–3 s
+ * of AirPlay, Cast or DLNA.
  *
  * Packet: "SBL1" | type:u8 | channels:u8 | frames:u16 | seq:u32 | sampleRate:u32 | payload
  *   type 0 = audio (payload = interleaved s16le), 1 = info (payload = UTF-8 sender name), 2 = stop,
- *   3 = metadata (payload = UTF-8 JSON)
+ *   3 = metadata (payload = UTF-8 JSON), 4 = due (payload = ms as UTF-8 digits, since 1.0.1). Unknown types are ignored.
  * Discovery: sender broadcasts "SBL1?" to UDP [DISCOVERY_PORT]; receivers answer with JSON
  *   {"name": "...", "port": 12890, "kind": "phone" | "receiver"}.
  */
@@ -33,8 +33,14 @@ object LiveProtocol {
     const val TYPE_STOP = 2
     /** JSON now-playing info (title, artist, album, artworkUrl) for receivers with a screen. */
     const val TYPE_META = 3
+    /**
+     * How long after the sound being sent now its picture shows (ms). A player waits with the picture for its own device's
+     * output, which is a lot with Bluetooth headphones: that much time the listener has.
+     */
+    const val TYPE_DUE = 4
     private val MAGIC = byteArrayOf('S'.code.toByte(), 'B'.code.toByte(), 'L'.code.toByte(), '1'.code.toByte())
     val PROBE = "SBL1?".toByteArray()
+    private val RATES = 8_000..192_000
 
     class Packet(val type: Int, val seq: Long, val sampleRate: Int, val channels: Int, val pcm: ShortArray, val text: String?)
 
@@ -77,12 +83,13 @@ object LiveProtocol {
         return when (type) {
             TYPE_AUDIO -> {
                 val n = minOf(frames * channels, (len - HEADER) / 2)
+                if (rate !in RATES || n == 0) return null // anyone on the Wi-Fi can send one: nothing could play it
                 val pcm = ShortArray(n)
                 bb.order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until n) pcm[i] = bb.short
                 Packet(type, seq, rate, channels, pcm, null)
             }
-            TYPE_INFO, TYPE_META -> Packet(type, seq, rate, channels, ShortArray(0), String(data, HEADER, len - HEADER))
+            TYPE_INFO, TYPE_META, TYPE_DUE -> Packet(type, seq, rate, channels, ShortArray(0), String(data, HEADER, len - HEADER))
             else -> Packet(type, seq, rate, channels, ShortArray(0), null)
         }
     }
@@ -99,9 +106,32 @@ object LiveProtocol {
         return out.toList()
     }
 
+    private val NOT_LAN = listOf("rmnet", "ccmni", "v4-", "dummy", "tun", "ppp", "pdp", "ipsec", "wg")
+
+    /**
+     * Whether [a] is on a Wi-Fi, hotspot or cable network this device is on. Friends' phones and TVs are, so nobody else
+     * (on the internet, or on the mobile network) gets an answer, the device's name, or to play something here.
+     */
+    fun isNearby(a: InetAddress): Boolean {
+        if (a.isLoopbackAddress) return true
+        val ip = a.address
+        if (ip.size != 4) return false
+        fun bits(b: ByteArray) = b.fold(0) { v, x -> (v shl 8) or (x.toInt() and 0xFF) }
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { n -> runCatching { n.isUp && !n.isLoopback }.getOrDefault(false) && NOT_LAN.none { n.name.startsWith(it) } }
+                .flatMap { it.interfaceAddresses }
+                .any { ia ->
+                    val own = ia.address.address
+                    val prefix = ia.networkPrefixLength.toInt()
+                    own.size == 4 && prefix in 8..32 && (bits(own) xor bits(ip)) and (-1 shl (32 - prefix)) == 0
+                }
+        }.getOrDefault(false)
+    }
+
     data class Found(val name: String, val host: String, val port: Int, val kind: String = "phone")
 
-    /** Finds phones that are in "Listen to a friend" mode on the same Wi-Fi or hotspot. */
+    /** Finds the phones that listen (Watch together) on the same Wi-Fi or hotspot. */
     fun discover(timeoutMs: Int = 1500): List<Found> {
         val found = LinkedHashMap<String, Found>()
         DatagramSocket().use { s ->
@@ -130,7 +160,7 @@ object LiveProtocol {
 /** Sends live PCM to one listening phone. Pure JVM, so it can be tested without a device. */
 class LiveSender(host: String, private val port: Int, private val senderName: String, private val sampleRate: Int, private val channels: Int) : Closeable {
     private val address = InetAddress.getByName(host)
-    private val socket = DatagramSocket()
+    private val socket = DatagramSocket().apply { runCatching { trafficClass = 0xA0 } } // Wi-Fi's queue for video goes ahead of downloads
     private var seq = 0L
     private val pending = ShortArray(LiveProtocol.FRAMES_PER_PACKET * channels)
     private var pendingFrames = 0
@@ -161,6 +191,11 @@ class LiveSender(host: String, private val port: Int, private val senderName: St
 
     fun sendMeta(json: String) {
         val p = LiveProtocol.encode(LiveProtocol.TYPE_META, seq, sampleRate, channels, null, 0, 0, text = json)
+        runCatching { socket.send(DatagramPacket(p, p.size, address, port)) }
+    }
+
+    fun sendDue(ms: Int) {
+        val p = LiveProtocol.encode(LiveProtocol.TYPE_DUE, seq, sampleRate, channels, null, 0, 0, text = "$ms")
         runCatching { socket.send(DatagramPacket(p, p.size, address, port)) }
     }
 

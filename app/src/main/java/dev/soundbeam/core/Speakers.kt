@@ -9,8 +9,11 @@ data class SpeakerGroup(
     val key: String,
     val name: String,
     val options: List<Device>,
-    val chosen: Device,
 ) {
+    /** The connection used unless another one was picked. */
+    val chosen get() = options.first()
+    fun choose(via: String?): Device = options.firstOrNull { it.id == via } ?: chosen
+
     val kind: SpeakerKind
         get() = when {
             options.any { it.protocol == Protocol.RECEIVER } -> SpeakerKind.TV
@@ -38,12 +41,11 @@ object Speakers {
     fun groupKey(d: Device): String =
         if (d.protocol == Protocol.CAST && d.port != 8009) "${d.host}:${d.port}" else d.host
 
-    fun group(devices: List<Device>, via: Map<String, String>): List<SpeakerGroup> =
+    /** @param idOf the speaker's id at an address ([groupKey]) */
+    fun group(devices: List<Device>, idOf: (String) -> String?): List<SpeakerGroup> =
         devices.groupBy { groupKey(it) }.map { (key, list) ->
             val sorted = list.sortedBy { DEFAULT_ORDER.indexOf(it.protocol) }
-            val chosen = list.firstOrNull { it.id == via[key] } ?: sorted.first()
-            val name = list.minBy { NAME_ORDER.indexOf(it.protocol) }.name
-            SpeakerGroup(key, cleanName(name), sorted, chosen)
+            SpeakerGroup(idOf(key) ?: "net:$key", cleanName(list.minBy { NAME_ORDER.indexOf(it.protocol) }.name), sorted)
         }.sortedBy { it.name.lowercase() }
 
     /** Sonos UPnP names look like "192.168.1.20 - Sonos Move 2 - RINCON_..."; keep the readable part. */
@@ -74,6 +76,6 @@ object Speakers {
         Protocol.DLNA -> "Works with many smart TVs and AV receivers. Usually a few seconds behind."
         Protocol.ARIACAST -> "For Music Assistant and other AriaCast receivers."
         Protocol.RECEIVER -> "A Fire TV or Android TV running the free SoundBeam Receiver app."
-        Protocol.LIVE -> "A phone in \"Listen to a friend\" mode. Lowest delay - made for watching videos together."
+        Protocol.LIVE -> "A phone that listens in Watch together. It has the shortest delay."
     }
 }

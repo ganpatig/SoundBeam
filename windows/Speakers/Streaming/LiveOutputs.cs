@@ -10,11 +10,15 @@ namespace SoundBeam.Speakers.Streaming;
 /// <summary>
 /// Streams with the low-latency SoundBeam Live protocol: to a phone in SoundBeam's "Listen to a
 /// friend" mode, or to a SoundBeam Receiver on a Fire TV / Android TV.
+/// <para>A phone gets the sound the moment Windows has it, and hears how long the picture waits for this PC's own sound,
+/// so it can be in step with the film.</para>
 /// </summary>
 public sealed class LiveOutput(NetDevice device) : NetOutput(device)
 {
     private readonly BlockingCollection<PcmBlock> _queue = new(4000);
     private LiveSender? _sender;
+
+    protected internal override bool InAHurry => Device.Protocol == NetProtocol.Live;
 
     protected override void Start()
     {
@@ -23,9 +27,11 @@ public sealed class LiveOutput(NetDevice device) : NetOutput(device)
         _sender = s;
         new Thread(() =>
         {
-            while (!Stopping)
+            if (InAHurry) _sender?.GoFirst();
+            for (int i = 0; !Stopping; i++)
             {
-                Thread.Sleep(1000);
+                if (InAHurry && Session.Options.PictureDue() is { } ms) _sender?.SendDue(ms);
+                Thread.Sleep(i < 4 ? 250 : 1000); // it isn't known at once
                 _sender?.SendInfo();
             }
         }) { IsBackground = true, Name = "Live info" }.Start();
@@ -47,23 +53,39 @@ public sealed class LiveOutput(NetDevice device) : NetOutput(device)
 
     protected internal override void OnBlock(PcmBlock block)
     {
-        if (_sender != null) Offer(_queue, block);
+        if (_sender != null && !InAHurry) Offer(_queue, block);
+    }
+
+    private volatile bool _waits;
+
+    protected internal override void OnAtOnce(PcmBlock block)
+    {
+        if (_sender is not { } s) return;
+        if (DelaySeconds > 0) _waits = true; // from then on in order, by way of the queue
+        if (_waits) Offer(_queue, block);
+        else s.Send(Muted ? new short[block.Pcm.Length] : block.Pcm, block.Rate);
     }
 
     private void SendLoop()
     {
         short[] silence = [];
+        var follow = new StreamDelay();
         while (!Stopping)
         {
             if (!_queue.TryTake(out PcmBlock? b, 200)) continue;
-            WaitUntil(b.Time + DelaySeconds);
-            ReadOnlySpan<short> pcm = b.Pcm;
+            // A changed delay: silence goes out now, or audio is left out (see StreamDelay).
+            int gap = follow.Follow(DelaySeconds, b.Rate);
+            if (gap > 0) _sender?.Send(new short[gap * 2], b.Rate);
+            int drop = follow.Skip(b.Frames);
+            if (drop == b.Frames) continue;
+            WaitUntil(b.Time + (double)drop / b.Rate + DelaySeconds);
+            ReadOnlySpan<short> pcm = b.Pcm.AsSpan(drop * 2);
             if (Muted)
             {
                 if (silence.Length != pcm.Length) silence = new short[pcm.Length];
                 pcm = silence;
             }
-            _sender?.Send(pcm);
+            _sender?.Send(pcm, b.Rate);
         }
     }
 
@@ -227,14 +249,19 @@ public sealed class AriaCastOutput(NetDevice device) : NetOutput(device)
     private void SendLoop()
     {
         var silence = new byte[FrameBytes];
+        var follow = new StreamDelay();
         while (!Stopping)
         {
             if (!_queue.TryTake(out var f, 1000)) continue;
-            WaitUntil(f.Time + DelaySeconds);
             ClientWebSocket? a = _audio;
             if (a == null || a.State != WebSocketState.Open) break;
+            // A changed delay, in whole 20 ms frames: silent frames go out now, or frames are left out (see StreamDelay).
+            int gap = follow.Follow(DelaySeconds, OutRate * 4 / FrameBytes);
+            if (follow.Skip(1) == 1) continue;
             try
             {
+                for (int i = 0; i < gap; i++) a.SendAsync(silence, WebSocketMessageType.Binary, true, CancellationToken.None).GetAwaiter().GetResult();
+                WaitUntil(f.Time + DelaySeconds);
                 a.SendAsync(Muted ? silence : f.Data, WebSocketMessageType.Binary, true, CancellationToken.None).GetAwaiter().GetResult();
             }
             catch

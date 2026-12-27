@@ -1,62 +1,98 @@
 package dev.soundbeam
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.database.ContentObserver
+import android.content.SharedPreferences
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioManager.STREAM_MUSIC
+import android.media.AudioPlaybackConfiguration
 import android.media.VolumeProvider
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
-import android.provider.Settings
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlin.math.abs
-import kotlin.math.sign
+import android.util.Log
+import dev.soundbeam.core.SpeakerEngine
+import org.json.JSONObject
 
 /**
- * While streaming, the phone's volume buttons control the speakers - and only the speakers.
+ * While a speaker can be heard, the volume keys of this phone move the speakers, and the phone itself is quiet.
  *
- * 1. A media session with *remote* playback receives volume-key presses (and shows a SoundBeam
- *    slider in the volume panel). Each press moves every active speaker by one step.
- * 2. Android gives the keys to whichever media app most recently started playing (e.g. YouTube),
- *    so we claim them back regularly - never while the user is pressing.
- * 3. A press that still reaches the phone's media volume is caught from Android's per-change
- *    volume event (old and new value of that one press, so quick presses are never merged or
- *    lost), applied to the speakers, and the phone's volume is put straight back.
+ * 1. A media session with remote playback takes the keys, and Android's own volume panel shows the speakers' volume.
+ * 2. Android gives the keys to the app that started to play last. So when another app starts something, this session goes
+ *    back in front of it: never while a key is held.
+ * 3. While the app that plays is on screen, that isn't enough: since Android 15 the keys then change the phone's own volume,
+ *    whatever session is in front (and before, if the app asks for it, as YouTube and most players do). So that volume is held
+ *    a little above zero, where both keys do change it, and muted. Each change moves the speakers instead and is put back.
+ *
+ * All of it waits for something to happen: nothing here runs by the clock. It has a thread of its own, so a busy screen
+ * never holds up a key.
  */
-class VolumeKeys(private val ctx: Context) {
-    private val main = Handler(Looper.getMainLooper())
-    private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var session: MediaSession? = null
-    private var provider: VolumeProvider? = null
-    private var observer: ContentObserver? = null
-    private var receiver: BroadcastReceiver? = null
-    private var lockedIndex = 0
-    @Volatile private var lastPressAt = 0L
-    @Volatile private var lastEventAt = 0L
-    private val jobs = ArrayList<Job>()
+class VolumeKeys(private val ctx: Context, private val prefs: SharedPreferences) {
+    private val am = ctx.getSystemService(AudioManager::class.java)
+    private val hand by lazy { Handler(HandlerThread("volume-keys").apply { start() }.looper) }
+    private val speakers: SpeakerEngine get() = Engine.speakers
 
-    fun start() {
-        val p = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 100, Engine.masterVolume()) {
+    @Volatile private var wanted = false
+    @Volatile private var session: MediaSession? = null
+    @Volatile private var provider: VolumeProvider? = null
+    private var on = false
+    private var pressedAt = NEVER
+    @Volatile private var screen: Activity? = null
+
+    /** The phone's own volume before it was held, for each way its sound comes out (speaker, headphones…). Outlives the app. */
+    private val before = HashMap<Int, Int>()
+
+    init {
+        runCatching { JSONObject(prefs.getString(KEY, "{}")!!).let { j -> j.keys().forEach { before[it.toInt()] = j.getInt(it) } } }
+        // The app ended in the middle of playing: the phone gets its volume back now
+        if (before.isNotEmpty()) hand.post(::release)
+    }
+
+    /** The speakers can be heard (or not any more). */
+    fun hold(yes: Boolean) {
+        if (yes == wanted) return
+        wanted = yes
+        hand.post { if (wanted != on) if (wanted) start() else stop() }
+    }
+
+    /** The speakers' volume, for Android's panel. */
+    fun show(volume: Int) { provider?.let { if (it.currentVolume != volume) it.currentVolume = volume } }
+
+    /** A screen of SoundBeam is in front: its volume keys go straight to the speakers. */
+    fun screen(a: Activity?) {
+        screen = a
+        a?.mediaController = session?.controller
+    }
+
+    // ------------------------------------------------------------------------------ taking the keys
+
+    private fun start() {
+        on = true
+        val p = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 100, speakers.master()) {
             override fun onAdjustVolume(direction: Int) {
-                lastPressAt = SystemClock.elapsedRealtime()
-                if (direction != 0) Engine.adjustAllVolumes(direction * STEP)
-                currentVolume = Engine.masterVolume()
+                pressedAt = now
+                when (direction) {
+                    AudioManager.ADJUST_RAISE -> speakers.move(STEP)
+                    AudioManager.ADJUST_LOWER -> speakers.move(-STEP)
+                    AudioManager.ADJUST_MUTE -> if (speakers.master() > 0) speakers.toggleMute()
+                    AudioManager.ADJUST_UNMUTE -> if (speakers.master() == 0) speakers.toggleMute()
+                    AudioManager.ADJUST_TOGGLE_MUTE -> speakers.toggleMute()
+                }
+                currentVolume = speakers.master() // also when nothing moved: Android has drawn its own guess
             }
 
             override fun onSetVolumeTo(volume: Int) {
-                lastPressAt = SystemClock.elapsedRealtime()
-                Engine.setMasterVolume(volume)
-                currentVolume = Engine.masterVolume()
+                pressedAt = now
+                speakers.setMaster(volume)
+                currentVolume = speakers.master()
             }
         }
         provider = p
@@ -65,118 +101,191 @@ class VolumeKeys(private val ctx: Context) {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() = Engine.mediaCommand("play")
                 override fun onPause() = Engine.mediaCommand("pause")
+                override fun onStop() = Engine.mediaCommand("stop")
                 override fun onSkipToNext() = Engine.mediaCommand("next")
                 override fun onSkipToPrevious() = Engine.mediaCommand("previous")
-            })
+            }, hand)
+            setSessionActivity(StatusNote.picker(ctx))
             isActive = true
         }
-        claimKeys()
-
-        // Keep the system slider in step when volumes change in the app
-        jobs += Engine.scope.launch {
-            Engine.volumes.collectLatest { main.post { provider?.currentVolume = Engine.masterVolume() } }
-        }
-        // Take the keys back whenever another app starts/pauses/changes track ...
-        jobs += Engine.scope.launch {
-            Engine.nowPlaying.collectLatest {
-                delay(400)
-                main.post { claimKeysIfIdle() }
-            }
-        }
-        // ... and every couple of seconds anyway (works without notification access too)
-        jobs += Engine.scope.launch {
-            while (isActive) {
-                delay(2000)
-                main.post { claimKeysIfIdle() }
-            }
-        }
-
-        lockedIndex = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-
-        // Primary safety net: one event per volume change, carrying that change's old and new value
-        val r = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) {
-                if (i.getIntExtra(EXTRA_STREAM_TYPE, -1) != AudioManager.STREAM_MUSIC) return
-                val now = i.getIntExtra(EXTRA_VALUE, -1)
-                val prev = i.getIntExtra(EXTRA_PREV_VALUE, -1)
-                lastEventAt = SystemClock.elapsedRealtime()
-                if (now < 0 || prev < 0 || now == prev) return
-                if (now == lockedIndex) return // our own restore
-                onPhoneVolumePressed(now - prev)
-            }
-        }
-        val filter = IntentFilter(VOLUME_CHANGED_ACTION)
-        if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED) else ctx.registerReceiver(r, filter)
-        receiver = r
-
-        // Backup for phones that don't send that event: compare readings (only if no event came)
-        val o = object : ContentObserver(main) {
-            override fun onChange(selfChange: Boolean) {
-                main.postDelayed({
-                    if (SystemClock.elapsedRealtime() - lastEventAt < 1000) return@postDelayed
-                    val now = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    if (now != lockedIndex) onPhoneVolumePressed(now - lockedIndex)
-                }, 150)
-            }
-        }
-        ctx.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, o)
-        observer = o
+        claim()
+        screen?.let { a -> a.runOnUiThread { a.mediaController = session?.controller } }
+        val f = IntentFilter(VOLUME_CHANGED)
+        // Only Android itself sends this one: no other app gets to move the speakers with it
+        if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(changes, f, null, hand, Context.RECEIVER_NOT_EXPORTED) else ctx.registerReceiver(changes, f, null, hand)
+        am.registerAudioPlaybackCallback(players, hand)
+        am.registerAudioDeviceCallback(outputs, hand)
+        quietPhone()
     }
 
-    /** A press changed the phone's own volume: move the speakers instead and undo it on the phone. */
-    private fun onPhoneVolumePressed(delta: Int) {
-        lastPressAt = SystemClock.elapsedRealtime()
-        val steps = abs(delta).coerceAtMost(4)
-        Engine.adjustAllVolumes(delta.sign * steps * STEP)
-        runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, lockedIndex, 0) }
-        main.removeCallbacks(reclaimAfterPress)
-        main.postDelayed(reclaimAfterPress, 700)
-    }
-
-    private val reclaimAfterPress = Runnable { claimKeysIfIdle() }
-
-    private fun claimKeysIfIdle() {
-        // Re-claiming flips our session through "paused" for an instant; don't do it mid-press
-        if (SystemClock.elapsedRealtime() - lastPressAt < 600) {
-            main.removeCallbacks(reclaimAfterPress)
-            main.postDelayed(reclaimAfterPress, 600)
-            return
-        }
-        claimKeys()
-    }
-
-    /**
-     * Android routes volume keys to the most recently *activated* playing session, so briefly
-     * leaving and re-entering the playing state puts SoundBeam back in front.
-     */
-    private fun claimKeys() {
-        val s = session ?: return
-        s.setPlaybackState(PlaybackState.Builder().setState(PlaybackState.STATE_PAUSED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f).build())
-        s.setPlaybackState(PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f).build())
-    }
-
-    fun stop() {
-        jobs.forEach { it.cancel() }
-        jobs.clear()
-        main.removeCallbacks(reclaimAfterPress)
-        receiver?.let { runCatching { ctx.unregisterReceiver(it) } }
-        receiver = null
-        observer?.let { ctx.contentResolver.unregisterContentObserver(it) }
-        observer = null
-        session?.let {
-            it.isActive = false
-            it.release()
-        }
+    private fun stop() {
+        on = false
+        hand.removeCallbacks(again)
+        hand.removeCallbacks(answer)
+        hand.removeCallbacks(hush)
+        runCatching { ctx.unregisterReceiver(changes) }
+        am.unregisterAudioPlaybackCallback(players)
+        am.unregisterAudioDeviceCallback(outputs)
+        screen?.let { a -> a.runOnUiThread { a.mediaController = null } }
+        session?.let { it.isActive = false; it.release() }
         session = null
         provider = null
+        release()
     }
 
+    private val again = Runnable { claimWhenIdle() }
+
+    /** Another app may have moved in front: back there in a moment, and not between two presses. */
+    fun claimSoon(after: Long = 400) {
+        if (!wanted) return
+        hand.removeCallbacks(again)
+        hand.postDelayed(again, after)
+    }
+
+    private fun claimWhenIdle() {
+        if (!on) return
+        if (now - pressedAt < IDLE) claimSoon(IDLE) else claim()
+    }
+
+    /** Android puts a session in front when it says it's skipping through its media; saying "playing" again does nothing. */
+    private fun claim() {
+        val s = session ?: return
+        s.setPlaybackState(state(PlaybackState.STATE_FAST_FORWARDING))
+        s.setPlaybackState(state(PlaybackState.STATE_PLAYING))
+    }
+
+    private fun state(s: Int) = PlaybackState.Builder().setState(s, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
+        .setActions(PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS).build()
+
+    private val players = object : AudioManager.AudioPlaybackCallback() {
+        private var count = 0
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            val n = configs?.size ?: 0
+            if (n > count) claimSoon() // something started
+            count = n
+        }
+    }
+
+    // ------------------------------------------------------------------------------ presses that reach the phone's own volume
+
+    private val caught = CaughtKeys()
+
+    private val changes = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (!on || i.getIntExtra(STREAM, -1) != STREAM_MUSIC) return
+            val from = i.getIntExtra(BEFORE, caught.held)
+            val to = i.getIntExtra(VALUE, caught.held)
+            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "keys: the phone's volume went from $from to $to")
+            if (caught.report(from, to, now)) { hand.removeCallbacks(answer); hand.post(answer) } // behind the reports that wait
+        }
+    }
+
+    private val answer = Runnable {
+        if (on) {
+            pressed(caught.answer { put(caught.held) })
+            // A press up ends the phone's silence. Where muting it again takes long, a held key would have to wait for that and
+            // run on after it's let go: there it's muted once the key is left alone. Until then it's nearly as quiet as it gets.
+            hand.removeCallbacks(hush)
+            hand.postDelayed(hush, if (slowToMute) IDLE else 0)
+        }
+    }
+
+    private fun pressed(steps: Int) {
+        if (steps == 0) return
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "keys: pressed $steps")
+        pressedAt = now
+        // After a hiccup it may be many at once. That mustn't get loud all of a sudden
+        speakers.move(steps.coerceIn(-4, 4) * STEP)
+        // Android just showed the phone's own volume: show the speakers' instead
+        runCatching { session?.controller?.adjustVolume(AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI) }
+        claimSoon(IDLE)
+    }
+
+    // ------------------------------------------------------------------------------ the phone's own volume
+
+    private fun put(index: Int) = change { am.setStreamVolume(STREAM_MUSIC, index, 0) }
+
+    private var slowToMute = false
+    private val hush = Runnable {
+        if (on && Engine.fullySilent.value) {
+            val began = now
+            change { am.adjustStreamVolume(STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
+            slowToMute = now - began > 15
+        }
+    }
+
+    private inline fun change(how: () -> Unit) {
+        try { how() } catch (e: SecurityException) { Log.i(TAG, "volume: ${e.message}") } // Do Not Disturb can forbid it
+    }
+
+    private fun quietPhone() {
+        val out = output()
+        if (out !in before) {
+            before[out] = am.getStreamVolume(STREAM_MUSIC)
+            save()
+        }
+        caught.hold(if (Engine.fullySilent.value) MUTED else QUIET)
+        put(caught.held)
+        hush.run()
+    }
+
+    /** No speaker plays any more: the phone's own volume is as it was. */
+    private fun release() {
+        before.remove(output())?.let { was ->
+            // Changed by hand since (after the app was killed): then that counts
+            if (am.isStreamMute(STREAM_MUSIC) || am.getStreamVolume(STREAM_MUSIC) <= MUTED) put(was)
+            save()
+        }
+        // The volume of headphones that have left meanwhile: put back when they're used again
+        if (before.isNotEmpty()) am.registerAudioDeviceCallback(outputs, hand)
+    }
+
+    /** The setting changed while a speaker plays. */
+    fun settle() { hand.post { if (on) quietPhone() } }
+
+    /** Every way the sound comes out has a volume of its own. */
+    private val outputs = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(d: Array<out AudioDeviceInfo>?) = moved()
+        override fun onAudioDevicesRemoved(d: Array<out AudioDeviceInfo>?) = moved()
+        private fun moved() {
+            // Android needs a moment to route the sound there
+            hand.postDelayed({
+                if (on) quietPhone() else {
+                    release()
+                    if (before.isEmpty()) am.unregisterAudioDeviceCallback(this)
+                }
+            }, 300)
+        }
+    }
+
+    private fun output(): Int {
+        if (Build.VERSION.SDK_INT >= 33) runCatching { am.getAudioDevicesForAttributes(PhoneVolume.MUSIC).firstOrNull()?.type }.getOrNull()?.let { return it }
+        val there = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+        return ORDER.firstOrNull { it in there } ?: AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+    }
+
+    private fun save() = prefs.edit().putString(KEY, JSONObject(before.mapKeys { it.key.toString() }).toString()).apply()
+
+    private val now get() = SystemClock.elapsedRealtime()
+
     companion object {
+        private const val TAG = "SoundBeam"
         const val STEP = 5
-        // Android's (long-standing, non-SDK) per-change volume broadcast and its extras
-        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
-        private const val EXTRA_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
-        private const val EXTRA_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
-        private const val EXTRA_PREV_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
+        /** The phone's own volume while a speaker plays. Two steps above zero: even two quick presses down change it. */
+        private const val MUTED = 2
+        /** The same when it isn't to be muted, and can be heard. */
+        private const val QUIET = 1
+        private const val IDLE = 700L
+        private const val NEVER = Long.MIN_VALUE / 2
+        private const val KEY = "phoneVolumeBefore"
+        // Android's report of every volume change (there since the beginning, though not in the documentation)
+        private const val VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val STREAM = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
+        private const val BEFORE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
+        private val ORDER = listOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        )
     }
 }

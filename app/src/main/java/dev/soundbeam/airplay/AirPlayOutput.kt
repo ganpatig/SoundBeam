@@ -5,18 +5,20 @@ import dev.soundbeam.audio.SAMPLE_RATE
 import dev.soundbeam.core.Device
 import dev.soundbeam.core.NowPlaying
 import dev.soundbeam.core.Output
-import dev.soundbeam.core.OutputState
 import dev.soundbeam.core.Protocol
 import dev.soundbeam.core.StreamEnv
 import dev.soundbeam.util.Bplist
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.UUID
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 /**
  * One AirPlay receiver. AirPlay 2 receivers are paired (transient, or PIN for Apple TV),
@@ -31,64 +33,78 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
     private var step = "connect"
     private var fallback = false
     private lateinit var rtsp: RtspConnection
-    private lateinit var env: StreamEnv
     private lateinit var master: AirPlayMaster
     private lateinit var sessionUrl: String
-    private val sessionId = (Crypto.random.nextInt() and 0x7FFFFFFF).toLong()
+    /** Also the number its remote control has to name, so it mustn't be one that can be guessed. */
+    private val sessionId = 1L + Crypto.random.nextInt(Int.MAX_VALUE - 1)
 
     private var address: InetAddress? = null
     private var dataSocket: DatagramSocket? = null
     private var dataPort = 0
     private var remoteControlPort = 0
     private var audioKey: ByteArray? = null
+    private var events: Socket? = null
 
     @Volatile var offsetSamples = 0L
         private set
     @Volatile private var active = false
-    @Volatile private var stopped = false
-    private var volume = 50
     private var lastMetaKey: String? = null
 
+    /** Whether this receiver ended up on AirPlay 2 (false after a fallback to AirPlay 1). */
+    val isAirPlay2: Boolean get() = v2
+
+    /** The same speaker over UPnP, if it has that: the only way to learn the volume of an AirPlay speaker. */
+    private var twin: dev.soundbeam.net.Renderer? = null
+    /** The speaker's UPnP volume and AirPlay's are the same number: known for Sonos, else found out by trying. */
+    @Volatile private var sameScale = false
+    private var scaleTries = 0
+
+    /** What the speaker's remote control requests have to carry (the Active-Remote header). */
+    val remoteId: String get() = (sessionId and 0xFFFFFFFFL).toString()
+
     override fun start(env: StreamEnv) {
-        this.env = env
-        this.master = env.airplay
+        master = env.airplay
         address = InetAddress.getByName(device.host)
+        twin = env.twinOf(device)
+        sameScale = twin?.isSonos == true
+        env.startRemoteControl() // announced before the speaker looks for it
         val raopPort = device.txt["raopport"]?.toIntOrNull()
-        if (v2 && raopPort != null && device.id in needsV1) {
-            // Needed classic AirPlay last time: go straight there, so reconnecting takes a moment
-            // instead of waiting for the AirPlay 2 attempt to time out again
+        if (v2 && raopPort != null && (env.needsAirPlay1(device) || prefersAirPlay1(device))) {
+            // An AirPlay 2 set-up stalls on a Sonos, or did on this speaker last time: straight to AirPlay 1, which plays at once
             v2 = false
             fallback = true
         }
-
         if (!v2) {
             runStep { connect(if (fallback) raopPort ?: device.port else device.port); startV1() }
         } else {
             try {
                 runStep { connect(device.port); startV2() }
             } catch (e: Exception) {
-                // Some AirPlay 2 speakers (notably Sonos) stall on parts of the AirPlay 2 setup.
+                // Some AirPlay 2 speakers stall on parts of the AirPlay 2 setup.
                 // Retry the same speaker with classic AirPlay 1, which they also accept.
-                if (stopped || raopPort == null || (e is PairingException && e.needsPin)) throw e
+                if (stopping || raopPort == null || (e is PairingException && e.needsPin)) throw e
                 val first = e.message
                 resetSession()
                 v2 = false
                 fallback = true
                 try {
                     runStep { connect(raopPort); startV1() }
-                    needsV1 += device.id
+                    env.noteAirPlay1(device)
                 } catch (e2: Exception) {
                     throw IOException("AirPlay 2 ($first), AirPlay 1 (${e2.message})")
                 }
             }
         }
-        if (stopped) return
-        runCatching { sendVolume() }
+        if (stopping) return
+        // Playing starts at the speaker's own volume if it can be read, else at the one used last. AirPlay wants to be told
+        // one before the sound starts (many speakers fall back to a volume of their own otherwise).
+        canSetVolume = true
+        settleVolume()
+        link.sent(link.value)
+        runCatching { tell(link.value) }
         master.activate(this)
         active = true
-        Engine.setOutputState(device.id, OutputState.Playing)
         startKeepAlive()
-        Engine.nowPlaying.value?.let { onMetadata(it) }
     }
 
     /** Runs [block], labelling any failure with the protocol step it happened in. */
@@ -119,16 +135,18 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
         dataPort = 0
         remoteControlPort = 0
         audioKey = null
+        events?.close()
+        events = null
     }
 
     private fun openRtsp(port: Int): RtspConnection {
         val c = RtspConnection(device.host, port)
         c.connect()
-        val clientId = Engine.airplayIdentity().pairingId
+        val clientId = Engine.airPlayId
         c.commonHeaders["User-Agent"] = "AirPlay/381.13"
         c.commonHeaders["Client-Instance"] = clientId
         c.commonHeaders["DACP-ID"] = clientId
-        c.commonHeaders["Active-Remote"] = (sessionId and 0xFFFFFFFFL).toString()
+        c.commonHeaders["Active-Remote"] = remoteId
         return c
     }
 
@@ -182,12 +200,9 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
             PLIST,
         )
         if (!setupSession.ok) throw IOException("rejected (RTSP ${setupSession.status})")
+        openEvents(setupSession.body)
 
-        step = "RECORD"
-        val record = rtsp.request("RECORD", sessionUrl)
-        if (!record.ok) throw IOException("rejected (RTSP ${record.status})")
-
-        val latency = Engine.airplayLatencyMs.value.toLong() * SAMPLE_RATE / 1000
+        val latency = env.airPlayBufferMs.toLong() * SAMPLE_RATE / 1000
         val stream = linkedMapOf<String, Any?>(
             "audioFormat" to 0x40000, // ALAC 44100/16/2
             "audioMode" to "default",
@@ -214,6 +229,25 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
         remoteControlPort = (s0?.get("controlPort") as? Long)?.toInt() ?: 0
         if (dataPort == 0) throw IOException("Receiver did not return a data port")
         dataSocket = DatagramSocket().also { it.connect(address, dataPort) }
+
+        // Last, once the stream is set up: receivers wait for it before they play
+        step = "RECORD"
+        val (seq, rtp) = master.nextPosition()
+        val record = rtsp.request("RECORD", sessionUrl, headers = mapOf("X-Apple-ProtocolVersion" to "1", "Range" to "npt=0-", "RTP-Info" to "seq=$seq;rtptime=$rtp"))
+        if (!record.ok) throw IOException("rejected (RTSP ${record.status})")
+    }
+
+    /** AirPlay 2 receivers want their event channel opened; some won't play before that. What comes in isn't needed. */
+    private fun openEvents(reply: ByteArray) {
+        runCatching {
+            val port = ((Bplist.decode(reply) as? Map<*, *>)?.get("eventPort") as? Long)?.toInt() ?: 0
+            if (port == 0) return
+            val s = Socket().also { events = it }
+            s.connect(InetSocketAddress(address, port), 3000)
+            thread(isDaemon = true, name = "airplay-events") {
+                runCatching { val buf = ByteArray(4096); val i = s.getInputStream(); while (!stopping && i.read(buf) > 0) { /* only kept open */ } }
+            }
+        }.onFailure { android.util.Log.i("SoundBeam", "${device.name}: event channel: ${it.message}") }
     }
 
     private fun pinPairAndVerify(identity: PairingIdentity): ByteArray {
@@ -221,9 +255,9 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
         if (accessory == null) {
             if (!interactive) throw PairingException("needs the code from the TV again", needsPin = true)
             Pairing.pinStart(rtsp)
-            Engine.setOutputState(device.id, OutputState.WaitingForPin(device.name))
+            env.needsPin(this, true)
             val pin = Engine.awaitPin(device) ?: throw IOException("Pairing cancelled")
-            Engine.setOutputState(device.id, OutputState.Connecting)
+            env.needsPin(this, false)
             accessory = Pairing.pinSetup(rtsp, pin, identity)
             Engine.saveAirplayPairing(device.id, accessory)
         }
@@ -240,15 +274,16 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
      * Keeps the receiver's session alive and notices quickly when the speaker stops answering.
      */
     private fun startKeepAlive() {
-        val env = env
         thread(isDaemon = true, name = "airplay-keepalive") {
-            while (!stopped) {
+            while (!stopping) {
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
-                if (stopped) break
+                if (stopping) break
                 try {
                     if (v2) rtsp.request("POST", "/feedback") else rtsp.request("OPTIONS", "*")
                 } catch (e: Exception) {
-                    if (!stopped) env.lost(this, "the speaker stopped answering")
+                    if (stopping) break
+                    android.util.Log.i("SoundBeam", "${device.name}: AirPlay keep-alive: $e")
+                    env.lost(this, "the speaker stopped answering")
                     break
                 }
             }
@@ -307,9 +342,7 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
     private fun needsAuthSetup(): Boolean {
         val f = (device.txt["features"] ?: device.txt["ft"])?.split(',')?.firstOrNull()
             ?.trim()?.removePrefix("0x")?.removePrefix("0X")?.toLongOrNull(16) ?: 0L
-        val sonos = device.txt["manufacturer"]?.contains("Sonos", true) == true ||
-            device.model?.contains("Sonos", true) == true
-        return f and (1L shl 26) != 0L || sonos
+        return f and (1L shl 26) != 0L || isSonos(device)
     }
 
     // ------------------------------------------------------------------------------ streaming
@@ -345,21 +378,38 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
     }
 
     override fun setDelayMs(ms: Int) {
-        offsetSamples = ms.toLong() * SAMPLE_RATE / 1000
+        super.setDelayMs(ms)
+        offsetSamples = delayMs.toLong() * SAMPLE_RATE / 1000
     }
 
-    override fun setVolume(percent: Int) {
-        volume = percent
-        if (active) Engine.scope.launch { runCatching { sendVolume() } }
+    /** It plays its buffer first. */
+    override val startsAfterMs get() = delayMs + env.airPlayBufferMs
+
+    @Volatile private var canSetVolume = false
+
+    override fun applyVolume(percent: Int) {
+        if (!canSetVolume) return
+        tell(percent)
+        val t = twin ?: return
+        if (!sameScale && percent in 5..95 && scaleTries++ < 3) env.run { checkScale(t, percent) }
     }
 
-    override fun applyVolumeNow(percent: Int) {
-        volume = percent
-        if (active) runCatching { sendVolume() }
+    // AirPlay itself can't be asked for the volume. Its buttons come back through the remote control, but a Sonos and many
+    // TVs and AV receivers also answer UPnP, which knows about every change. That only helps when its volume is on the same
+    // scale as AirPlay's: else each reading would move the volume a little, on and on.
+    override val volumePollMs get() = if (twin != null) 2000L else 0L
+    override fun readVolume(): Int? = if (sameScale) twin?.let { dev.soundbeam.net.Upnp.getVolume(it) } else null
+
+    /** Reads back over UPnP what AirPlay just set: the same number means UPnP's volume can be followed. */
+    private suspend fun checkScale(t: dev.soundbeam.net.Renderer, sent: Int) {
+        delay(1500)
+        if (stopping || link.value != sent) return
+        val back = runCatching { dev.soundbeam.net.Upnp.getVolume(t) }.getOrNull() ?: return
+        if (!stopping && link.value == sent) sameScale = abs(back - sent) <= 2
     }
 
-    private fun sendVolume() {
-        val db = if (volume <= 0) -144.0 else -30.0 + 30.0 * volume / 100.0
+    private fun tell(percent: Int) {
+        val db = if (percent <= 0) -144.0 else -30.0 + 30.0 * percent / 100.0
         rtsp.request(
             "SET_PARAMETER", sessionUrl,
             String.format(java.util.Locale.US, "volume: %.6f\r\n", db).toByteArray(),
@@ -369,7 +419,7 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
 
     override fun onMetadata(np: NowPlaying) {
         if (!active) return
-        Engine.scope.launch {
+        env.run {
             runCatching {
                 val rtpInfo = mapOf("RTP-Info" to "rtptime=${master.currentRtpTime()}")
                 val key = "${np.title}|${np.artist}|${np.album}|${np.artworkJpeg?.size}"
@@ -411,34 +461,32 @@ class AirPlayOutput(device: Device, private val interactive: Boolean = true) : O
         return out.toByteArray()
     }
 
-    override fun abandon() {
-        stopped = true
-        active = false
-        if (::master.isInitialized) master.deactivate(this)
-        if (::rtsp.isInitialized) rtsp.close()
-        dataSocket?.close()
-    }
-
-    override fun stop() {
-        stopped = true
+    override fun stop(tell: Boolean) {
+        // While it's still connecting, or after a drop-out, closing the connection says enough
+        val say = tell && active
         active = false
         if (::master.isInitialized) master.deactivate(this)
         if (::rtsp.isInitialized) {
-            runCatching {
+            if (say) runCatching {
+                rtsp.answerWithin(1500)
                 if (v2) rtsp.request("TEARDOWN", sessionUrl, Bplist.encode(emptyMap<String, Any>()), PLIST)
                 else rtsp.request("TEARDOWN", sessionUrl)
             }
             rtsp.close()
         }
         dataSocket?.close()
+        events?.close()
     }
 
     companion object {
-        /** AirPlay 2 speakers that only worked over AirPlay 1 (e.g. Sonos Move 2), this run. */
-        private val needsV1: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         private const val PLIST = "application/x-apple-binary-plist"
         private const val FLAG_PIN = 1L shl 3
         private const val FLAG_PASSWORD = 1L shl 7
         private const val FLAG_ONE_TIME_PAIRING = 1L shl 9
+
+        private fun isSonos(d: Device) = d.txt["manufacturer"]?.contains("Sonos", true) == true || d.model?.contains("Sonos", true) == true
+
+        /** An AirPlay 2 set-up stalls on a Sonos for ten seconds and then fails: those that offer AirPlay 1 too get that at once. */
+        internal fun prefersAirPlay1(d: Device) = d.protocol == Protocol.AIRPLAY2 && d.txt["raopport"]?.toIntOrNull() != null && isSonos(d)
     }
 }

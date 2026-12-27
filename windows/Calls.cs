@@ -8,7 +8,7 @@ namespace SoundBeam;
 /// </summary>
 public static class Calls
 {
-    const string Root = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    internal const string Root = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
 
     public static string? MicInUseBy()
     {

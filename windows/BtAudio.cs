@@ -5,7 +5,13 @@ using System.Text.RegularExpressions;
 namespace SoundBeam;
 
 /// <summary>A paired Bluetooth audio device as Windows sees it.</summary>
-public sealed record Headset(string Mac, string Name, bool Connected, IReadOnlyList<string> FilterIds);
+public sealed record Headset(string Mac, string Name, bool Connected, IReadOnlyList<string> FilterIds)
+{
+    /// <summary>Headphones or a headset, by its Bluetooth class: they go where you go. A speaker stays where it is.</summary>
+    public bool Worn { get; init; }
+    /// <summary>Its sound output in Windows, while it's connected.</summary>
+    public string? OutputId { get; init; }
+}
 
 /// <summary>
 /// Connects and disconnects paired Bluetooth audio devices the same way the "Connect" / "Disconnect"
@@ -22,11 +28,12 @@ public static class BtAudio
     /// (bthenum, whose id carries the MAC address) and, on PCs with Bluetooth audio offload (recent Intel chips),
     /// Intel's offload driver, which is the one in use while the device is connected. Both are grouped by the
     /// device's container id; the device counts as connected if any of its endpoints is active, and the one-shot
-    /// connect/disconnect goes to every filter (both drivers support it).
+    /// connect/disconnect goes to every filter (both drivers support it). Paired headphones and speakers without any
+    /// endpoint right now are listed too (<see cref="Merge"/>).
     /// </summary>
     public static List<Headset> List()
     {
-        var groups = new Dictionary<Guid, (string? mac, string? name, bool connected, List<string> filters)>();
+        var groups = new Dictionary<Guid, (string? mac, string? name, bool connected, List<string> filters, string? output)>();
         var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
         foreach (var flow in new[] { 0 /*render*/, 1 /*capture*/ })
         {
@@ -44,7 +51,7 @@ public static class BtAudio
                     dev.GetState(out var state);
                     dev.OpenPropertyStore(0, out var props);
                     if (Props.GetGuid(props, Props.ContainerId) is not { } container) continue;
-                    if (!groups.TryGetValue(container, out var g)) g = (null, null, false, new List<string>());
+                    if (!groups.TryGetValue(container, out var g)) g = (null, null, false, new List<string>(), null);
                     var lower = filter.ToLowerInvariant();
                     if (lower.Contains("bthenum") || lower.Contains("bthhfenum"))
                     {
@@ -53,22 +60,55 @@ public static class BtAudio
                     }
                     g.name ??= Props.GetString(props, Props.InterfaceFriendlyName);
                     g.connected |= state == DEVICE_STATE_ACTIVE;
+                    if (flow == eRender && state == DEVICE_STATE_ACTIVE) g.output ??= Id(dev);
                     if (!g.filters.Contains(filter)) g.filters.Add(filter);
                     groups[container] = g;
                 }
+                catch (COMException e) when ((uint)e.HResult == 0xE000020B) { } // the device is gone from this PC, only its entry is left
                 catch (Exception e) { LogOnce("list: " + e.Message); }
                 finally { Marshal.ReleaseComObject(dev); }
             }
         }
         // Only containers with a Bluetooth (bthenum) endpoint are Bluetooth devices; built-in speakers etc. drop out here.
         var list = groups.Values.Where(g => g.mac != null)
-            .Select(g => new Headset(g.mac!, g.name ?? "Bluetooth audio", g.connected, g.filters)).ToList();
-        // Headphones we handed to another device by switching their audio service off have no audio endpoints until
-        // it's switched back on, so Windows doesn't list them. Keep them, or we could never take them back.
-        foreach (var mac in OffMacs())
-            if (!list.Any(h => h.Mac == mac))
-                list.Add(new Headset(mac, NameOf(mac), false, []));
+            .Select(g => new Headset(g.mac!, g.name ?? "Bluetooth audio", g.connected, g.filters) { OutputId = g.output }).ToList();
+        var paired = PairedAudio();
+        return Merge(list, OffMacs(), paired.Select(p => (p.mac, p.name)).ToList(), NameOf)
+            .Select(h => h with { Worn = paired.FirstOrDefault(p => p.mac == h.Mac).worn }).ToList();
+    }
+
+    /// <summary>
+    /// The devices to show, each once: those Windows has sound outputs for, then headphones we handed to another device
+    /// by switching their audio service off, then every other paired headphones or speaker. The last two have no sound
+    /// output until the service is switched back on, so Windows' sound settings don't list them. Without them we could
+    /// never take ours back, and a speaker whose audio was switched off elsewhere (in Control Panel, or by a SoundBeam
+    /// that lost its note of it) would never show up. "Use on this PC" switches the service on.
+    /// </summary>
+    internal static List<Headset> Merge(List<Headset> withOutputs, IEnumerable<string> switchedOff,
+        IReadOnlyList<(string mac, string name)> pairedAudio, Func<string, string> nameOf)
+    {
+        var list = new List<Headset>(withOutputs);
+        string Name(string mac) => pairedAudio.FirstOrDefault(p => p.mac == mac).name is { Length: > 0 } n ? n : nameOf(mac);
+        foreach (var mac in switchedOff.Concat(pairedAudio.Select(p => p.mac)))
+            if (!list.Any(h => h.Mac == mac)) list.Add(new Headset(mac, Name(mac), false, []));
         return list;
+    }
+
+    static readonly object pairedGate = new();
+    static (DateTime at, List<(string mac, string name, bool worn)> list) pairedCache = (DateTime.MinValue, []);
+
+    /// <summary>Paired headphones and speakers, by their Bluetooth device class. Read every 5 s at most: List runs every second.</summary>
+    static List<(string mac, string name, bool worn)> PairedAudio()
+    {
+        lock (pairedGate)
+        {
+            if (DateTime.UtcNow - pairedCache.at > TimeSpan.FromSeconds(5))
+            {
+                try { pairedCache = (DateTime.UtcNow, BtService.Paired().Where(d => BtService.IsAudio(d.ClassOfDevice)).Select(d => (d.Mac, d.Name, BtService.IsWorn(d.ClassOfDevice))).ToList()); }
+                catch (Exception e) { LogOnce("paired devices: " + e.Message); pairedCache = (DateTime.UtcNow, pairedCache.list); }
+            }
+            return pairedCache.list;
+        }
     }
 
     /// <summary>Diagnostics: every audio endpoint with its state and the KS filter it's wired to.</summary>
@@ -249,7 +289,9 @@ public static class BtAudio
         var h = List().FirstOrDefault(x => x.Mac == mac);
         if (h == null) return false;
         if (h.Connected) return true;
-        if (!WeSwitchedOff(mac))
+        // The driver's reconnect goes to a sound output: a device without one (its audio service off) goes straight
+        // to switching the service on.
+        if (!WeSwitchedOff(mac) && h.FilterIds.Count > 0)
         {
             Connect(h);
             if (await WaitFor(mac, true, 3000)) return true;
@@ -403,6 +445,11 @@ static class Props
 
     public static readonly PROPERTYKEY ContainerId = new() { fmtid = new("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C"), pid = 2 };
     public static readonly PROPERTYKEY InterfaceFriendlyName = new() { fmtid = new("026E516E-B814-414B-83CD-856D6FEF4822"), pid = 2 };
+    public static readonly PROPERTYKEY FriendlyName = new() { fmtid = new("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
+    /// <summary>"Speakers", "Headphones", a monitor's name: without the driver's.</summary>
+    public static readonly PROPERTYKEY Description = new() { fmtid = new("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 2 };
+    /// <summary>What an audio endpoint is: 4 = microphone, 5 = headset, 6 = handset, …</summary>
+    public static readonly PROPERTYKEY FormFactor = new() { fmtid = new("1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E"), pid = 0 };
 
     [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IPropertyStore
@@ -418,6 +465,13 @@ static class Props
     {
         s.GetValue(ref k, out var v);
         try { return v.vt == 31 ? Marshal.PtrToStringUni(v.p) : null; }
+        finally { PropVariantClear(ref v); }
+    }
+
+    public static uint? GetUInt(IPropertyStore s, PROPERTYKEY k)
+    {
+        s.GetValue(ref k, out var v);
+        try { return v.vt == 19 ? (uint)(v.p.ToInt64() & 0xFFFFFFFF) : null; }
         finally { PropVariantClear(ref v); }
     }
 

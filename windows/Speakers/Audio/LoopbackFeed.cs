@@ -15,7 +15,7 @@ namespace SoundBeam.Speakers.Audio;
 /// nothing, and silence is sent instead, so speakers get an unbroken stream as they do from the phone.
 /// </para>
 /// </summary>
-public sealed class LoopbackFeed : IDisposable
+public sealed class LoopbackFeed : ISoundSource
 {
     public const int Rate = 44100;
 
@@ -43,8 +43,14 @@ public sealed class LoopbackFeed : IDisposable
     private Timeline? _timeline;
     private SyncedReader? _reader;
     private double _retryAt;
+    private bool _heard;
     private float[] _stereo = new float[4096];
     private float[] _out = new float[Rate / 2];
+
+    // The way without waiting
+    private readonly DirectSound _direct = new();
+    private Func<bool>? _hurry;
+    private Action<PcmBlock>? _atOnce;
 
     // The steady output clock
     private double _t0;
@@ -71,6 +77,14 @@ public sealed class LoopbackFeed : IDisposable
 
     /// <summary>The captured output changed (raised on the feed thread; argument = the new output's id or null).</summary>
     public event Action<string?>? OutputChanged;
+
+    public void AtOnce(Func<bool> wanted, Action<PcmBlock> sink)
+    {
+        _atOnce = sink;
+        _hurry = wanted;
+    }
+
+    public bool Plays => _direct.Plays(Now);
 
     public void Start() => _thread.Start();
 
@@ -107,6 +121,7 @@ public sealed class LoopbackFeed : IDisposable
                         _retryAt = Now + 0.3;
                     }
                 }
+                if (_hurry?.Invoke() == true) _direct.Idle(Now, _atOnce!);
                 Feed();
             }
         }
@@ -152,6 +167,7 @@ public sealed class LoopbackFeed : IDisposable
             }
             else _timeline!.Reset();
             _format = format;
+            _heard = false;
             _log($"speakers: capturing {format}");
             SetOutput(id);
         }
@@ -208,11 +224,26 @@ public sealed class LoopbackFeed : IDisposable
                 if (_stereo.Length < frames * 2) _stereo = new float[frames * 2];
                 Span<float> stereo = _stereo.AsSpan(0, frames * 2);
                 if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) stereo.Clear();
-                else f.ToStereo((byte*)data, frames, stereo);
+                else
+                {
+                    f.ToStereo((byte*)data, frames, stereo);
+                    if (!_heard) NoteSound(stereo);
+                }
+                if (_hurry?.Invoke() == true) _direct.Take(stereo, f.Rate, time, now, Eq, _atOnce!);
                 Captured(stereo, time);
             }
             finally { cap.ReleaseBuffer(n); }
         }
+    }
+
+    /// <summary>Logs the first sound after the capture opens: shows it hears this PC (also while SoundBeam keeps it muted).</summary>
+    private void NoteSound(ReadOnlySpan<float> stereo)
+    {
+        float peak = 0;
+        foreach (float v in stereo) peak = Math.Max(peak, Math.Abs(v));
+        if (peak < 0.001f) return;
+        _heard = true;
+        _log($"speakers: hearing this PC's sound (peak {peak:0.000})");
     }
 
     private void Captured(ReadOnlySpan<float> stereo, double time)

@@ -14,18 +14,19 @@ public static class NetworkDiscovery
     public const string AriaCastType = "_audiocast._tcp.local";
     public const int AriaCastPort = 12889;
 
-    public static List<NetDevice> Scan(CancellationToken cancel = default, Action<string>? log = null)
+    /// <param name="found">Told about speakers as they answer (some within a tenth of a second), on any thread.</param>
+    public static List<NetDevice> Scan(CancellationToken cancel = default, Action<string>? log = null, Action<IReadOnlyList<NetDevice>>? found = null)
     {
-        var mdns = Task.Run(() => Safe(() => Mdns.Browse([AirPlayType, RaopType, CastType, AriaCastType], TimeSpan.FromSeconds(3), cancel), [], "mDNS", log));
-        var ssdp = Task.Run(() => Safe(() => Ssdp.Scan(TimeSpan.FromSeconds(3.5), cancel), new SsdpResult([], []), "SSDP", log));
+        var mdns = Task.Run(() => Safe(() => Mdns.Browse([AirPlayType, RaopType, CastType, AriaCastType], TimeSpan.FromSeconds(3), cancel,
+            soFar: found == null ? null : s => found(FromMdns(s))), [], "mDNS", log));
+        var ssdp = Task.Run(() => Safe(() => Ssdp.Scan(TimeSpan.FromSeconds(3.5), cancel,
+            found == null ? null : r => found([FromUpnp(r)])), new SsdpResult([], []), "SSDP", log));
         var aria = Task.Run(() => Safe(() => AriaCastBroadcast(cancel), [], "AriaCast", log));
         var live = Task.Run(() => Safe(() => LiveProtocol.Discover(TimeSpan.FromSeconds(1.5), cancel), [], "Live", log));
 
         var devices = new List<NetDevice>();
         List<MdnsService> services = mdns.GetAwaiter().GetResult();
-        devices.AddRange(AirPlay(services));
-        devices.AddRange(Cast(services));
-        devices.AddRange(services.Where(s => s.Type == AriaCastType).Select(s => AriaDevice(s.Instance, s.Host, s.Port, s.Txt)));
+        devices.AddRange(FromMdns(services));
         devices.AddRange(aria.GetAwaiter().GetResult());
         foreach (LiveProtocol.Found f in live.GetAwaiter().GetResult())
         {
@@ -35,11 +36,7 @@ public static class NetworkDiscovery
         }
 
         SsdpResult res = ssdp.GetAwaiter().GetResult();
-        foreach (UpnpRenderer r in res.Renderers)
-        {
-            devices.Add(new NetDevice("upnp:" + r.Id, r.Name, r.IsSonos ? NetProtocol.Sonos : NetProtocol.Dlna, r.Host, 0,
-                new Dictionary<string, string>(), r, string.Join(" ", new[] { r.Manufacturer, r.Model }.Where(x => x.Length > 0))));
-        }
+        devices.AddRange(res.Renderers.Select(FromUpnp));
         if (res.HeosHosts.Count > 0)
         {
             devices.AddRange(Safe(() =>
@@ -55,9 +52,18 @@ public static class NetworkDiscovery
         var liveHosts = devices.Where(d => d.Protocol == NetProtocol.Receiver && d.TxtValue("live") == "1").Select(d => d.Host).ToHashSet();
         devices.RemoveAll(d => d.Protocol == NetProtocol.Receiver && d.TxtValue("live") != "1" && liveHosts.Contains(d.Host));
 
-        return devices.GroupBy(d => d.Id).Select(g => g.First())
+        var all = devices.GroupBy(d => d.Id).Select(g => g.First())
             .OrderBy(d => d.Protocol).ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        found?.Invoke(all);
+        return all;
     }
+
+    private static List<NetDevice> FromMdns(List<MdnsService> services) =>
+        [.. AirPlay(services), .. Cast(services), .. services.Where(s => s.Type == AriaCastType).Select(s => AriaDevice(s.Instance, s.Host, s.Port, s.Txt))];
+
+    private static NetDevice FromUpnp(UpnpRenderer r) =>
+        new("upnp:" + r.Id, r.Name, r.IsSonos ? NetProtocol.Sonos : NetProtocol.Dlna, r.Host, 0,
+            new Dictionary<string, string>(), r, string.Join(" ", new[] { r.Manufacturer, r.Model }.Where(x => x.Length > 0)));
 
     private static T Safe<T>(Func<T> f, T fallback, string what, Action<string>? log)
     {
@@ -151,7 +157,7 @@ public static class NetworkDiscovery
                 try
                 {
                     if (JsonNode.Parse(Encoding.UTF8.GetString(d)) is not JsonObject j) return;
-                    string host = j["ip"]?.GetValue<string>() is { Length: > 0 } ip ? ip : from.Address.ToString();
+                    string host = from.Address.ToString(); // not what it says: an answer mustn't lead to some other machine
                     int port = j["port"] is JsonValue p && p.TryGetValue(out int v) ? v : AriaCastPort;
                     var txt = new Dictionary<string, string>();
                     if (j["platform"]?.GetValue<string>() is { Length: > 0 } plat) txt["platform"] = plat;

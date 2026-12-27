@@ -18,10 +18,10 @@ android {
         // that connect to one device at a time let go (handoff/BtControl). Google Play requires a current target, so its
         // build leaves those headphones to the user and only moves multipoint ones by itself.
         targetSdk = if (playAppId != null) 36 else 32
-        versionCode = 12
-        versionName = "0.8.0"
+        versionCode = 16
+        versionName = "1.0.1"
+        testInstrumentationRunner = "dev.soundbeam.OnAPhone"
     }
-    if (playAppId != null) sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
     lint {
         // The GitHub build targets 32 on purpose (see targetSdk); the Play build targets 36.
         disable += "ExpiredTargetSdkVersion"
@@ -56,6 +56,11 @@ android {
     buildFeatures {
         compose = true
     }
+    // The pretend speaker is used by the tests on a computer and by those on a phone
+    sourceSets {
+        getByName("test").java.srcDir("src/sharedTest/java")
+        getByName("androidTest").java.srcDir("src/sharedTest/java")
+    }
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
@@ -63,14 +68,16 @@ android {
                 // Render real screenshots (docs/screenshots) when run with -Pscreenshots
                 it.systemProperty("roborazzi.test.record", "true")
                 it.systemProperty("robolectric.graphicsMode", "NATIVE")
-                // -Pplay renders Google Play-sized (2:1) screenshots into docs/play/screenshots
+                // -Pplay renders Google Play-sized (9:16, 1215x2160) screenshots into docs/play/screenshots
                 val play = project.findProperty("play") != null
                 it.systemProperty(
                     "screenshots.dir",
                     rootProject.file(if (play) "docs/play/screenshots" else "docs/screenshots").absolutePath,
                 )
-                if (play) it.systemProperty("screenshots.qualifiers", "w400dp-h800dp-xxhdpi")
-                it.maxHeapSize = "2g"
+                if (play) it.systemProperty("screenshots.qualifiers", "w405dp-h720dp-xxhdpi")
+                it.maxHeapSize = "1g"
+                it.maxParallelForks = 3 // the test classes don't share ports or files
+                it.jvmArgs("-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1") // starts faster, and needs half the memory
             }
         }
     }
@@ -98,4 +105,7 @@ dependencies {
     testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    // On a phone (src/androidTest): nothing of its own, only the same versions the app uses
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    androidTestImplementation("androidx.compose.ui:ui")
 }

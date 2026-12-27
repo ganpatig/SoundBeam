@@ -1,45 +1,56 @@
 # SoundBeam Privacy Policy
 
-_Last updated: 7 December 2026_
+_Last updated: 21 December 2026, for version 1.0_
 
-SoundBeam is a free, open-source Android app (with a companion Windows app) that plays the sound of other apps on speakers, TVs and phones on your local network, and moves your Bluetooth headphones between your own devices. This policy explains what data the app touches and what it does with it. The short version: **SoundBeam has no servers, no accounts, no ads and no analytics. Nothing leaves your home network unless you send it there.** The one exception is optional: if you set up headphone switching, your own devices can reach each other through a public relay, with messages end-to-end encrypted so that only your devices can read them.
+SoundBeam is a free, open-source app for Android and Windows. It plays the sound of other apps on speakers, TVs and phones on your own network, and moves speakers and Bluetooth headphones between your own devices. This policy says what it sees and what happens with it.
+
+The short version: **no servers, no accounts, no ads, no analytics. SoundBeam doesn't use the internet at all.** What it sends goes to the speakers you tap and to your own devices, and nowhere else.
+
+(Versions 0.8 and 0.9 could send encrypted messages through a public relay on the internet. That is gone.)
 
 ## Who we are
 
 SoundBeam is an open-source project published at <https://github.com/ganpatig/SoundBeam>. Questions about this policy: open an issue at <https://github.com/ganpatig/SoundBeam/issues>.
 
-## What SoundBeam accesses and why
+## What SoundBeam sees, why, and where it goes
 
 | What | Why | Where it goes |
 |---|---|---|
-| **Sound played by other apps** (Android's audio playback capture, which uses the microphone/"record audio" and screen-capture permissions) | To play that sound on the speakers you choose | Only to the speakers, TVs or phones **you select on your local network**, and only while you are streaming. It is not recorded or stored unless you turn on *Record to a file*. SoundBeam never captures your screen image and never uses the microphone itself. |
-| **Now-playing information** (song title, artist, album, cover art) via notification access, **only if you allow it** | To show what's playing on speakers that can display it | Only to the speakers/TVs you are streaming to. |
-| **Devices on your local network** (speaker names and addresses) | To list speakers you can play to | Stays on your phone. |
-| **Your phone's device name** | So a friend can recognise your phone in *Watch together* | Only to phones on your local network that are looking for it. |
-| **Settings** (chosen speakers, volumes, equalizer, pairing keys for AirPlay devices) | To remember your choices | Stored only on your phone. Deleted when you uninstall the app. |
-| **Recordings** (only if you turn on *Record to a file*) | Saving a copy of what you stream | Saved only on your phone, in the app's own folder. |
-| **Bluetooth headphones** (names and addresses of headphones paired with your phone, and whether they're connected), via the *Nearby devices* permission, **only if you set up headphone switching** | To move your headphones to whichever of your devices starts playing | Only to your own devices that use the same pair code. |
-| **Headphone switching messages** (your phone's name, your headphones' names, whether something is playing here or a call is on), **only if you set up headphone switching** | So your devices can hand the headphones over, like AirPods between an iPhone and a Mac | Directly between your devices over Bluetooth LE or your local network. If the *Internet relay* path is on (you can turn it off), also through the public [ntfy.sh](https://ntfy.sh) relay, end-to-end encrypted (AES-256-GCM, with a key made from your pair code) and sent with "do not cache": the relay sees your internet address and when messages pass, like any web server, but can't read them. |
+| **The sound other apps play.** On Android this needs the permission to record audio and the question about recording or casting the screen; Android has no smaller one. | To play it on the speakers you choose | Only to the speakers, TVs or phones **you tap**, on your own network, and only while they play. SoundBeam never captures the picture on your screen. It keeps no sound, unless you start *Record*. |
+| **The microphone**, only while *Play in step* runs | To hear the chirps it plays, and line your speakers up | Nowhere. The sound is measured and forgotten. |
+| **The song that plays** (title, artist, album, cover). On Android only if you allow notification access; SoundBeam asks Android not to send it any notifications. | To show it in SoundBeam, and on speakers and TVs that can | Only to the speakers and TVs you play on. |
+| **The speakers on your network**, and while the list is open, their volume and what they say they play | To show the list | Stays on the device. |
+| **Your Bluetooth headphones and speakers** (names, addresses, whether they're connected), through Android's *Nearby devices* permission | To show them in the list, and to move them | Only to your own devices with the same pair code. |
+| **What your devices tell each other**: their name, whether something plays or a call is on, which headphones they have, and which speakers they play on and how loud | So speakers and headphones can move between them, and each can change the other's volume | Directly from one of your devices to the other, over your Wi-Fi or by Bluetooth, always encrypted. A phone without a pair code says nothing. |
+| **Your device's name** (you can change it in the settings) | So you recognise it | To your own devices, to speakers you play on, and in *Watch together* to phones on the same network. |
+| **Settings** (volumes, equalizer, the pair code, keys of AirPlay speakers you paired with) | To remember them | Stay on the device, and are left out of Google's backup. |
+| **Recordings**, only if you start one | You asked for it | A file on your device. |
+| **A log**, on Windows (names of speakers and devices, and what happened; no songs, no sound) | To find out what went wrong | A file on your PC, which starts over when it's 2 MB large. It's never sent; you can attach it when you report a problem. |
 
-## What SoundBeam does not do
+## What SoundBeam doesn't do
 
-- It does not collect, sell or share personal data with the developer or any third party.
-- It has no servers of its own. Its only use of the internet is the optional headphone-switching relay described above, which carries encrypted messages between your own devices and nothing else.
-- It contains no advertising, analytics, tracking or crash-reporting SDKs.
-- It does not require an account.
+- It doesn't collect, sell or share personal data, with the developer or anyone else.
+- It doesn't use the internet. The links to the project page and the downloads open in your browser when you tap them.
+- It has no advertising, analytics, tracking or crash reports in it.
+- It needs no account.
+- It doesn't find out where you are. Android 10 and 11 ask for the location permission before an app may listen for Bluetooth messages; SoundBeam uses it for that only, and newer versions of Android aren't asked for it.
 
-## Data security
+## How it's protected
 
-Audio is sent directly between your phone and your devices over your local network. Headphone-switching messages are signed with a key made from your pair code (devices without it are ignored), and encrypted end to end when they go through the internet relay. The pair code is the key: keep it to yourself, and pick a new one in the Windows app if someone else has seen it. AirPlay 2 audio is encrypted by the AirPlay protocol; other protocols (DLNA, Sonos, HEOS, Chromecast, AriaCast and SoundBeam Live) send audio unencrypted on your local network, as those systems require.
+**Between your devices.** Every message is encrypted and signed (AES-256-GCM) with keys made from your pair code. Messages from anyone else are ignored, and so are old ones that someone recorded. What your devices say by Bluetooth looks random to others and carries nothing that would let someone recognise your device again half an hour later. The pair code is the key to all this: keep it to yourself. If someone has seen it, make a new one in the settings: on the PC next to the code, on the phone with *Leave* and *Make a code here instead*. Guessing codes is slow on purpose (600,000 rounds of PBKDF2).
+
+**To speakers.** AirPlay 2 encrypts the sound. Older AirPlay speakers, Chromecast, Sonos, HEOS, DLNA and AriaCast don't offer that to apps like this one. Their stream has a secret address that is new every time, so others on your network can't just open it. Someone able to record your network's traffic could still listen.
+
+**Watch together** with a friend's phone, and the **link to listen in a browser**, aren't encrypted either. On your home network or your phone's own hotspot that hardly matters. On a public Wi-Fi, someone with the right tools could listen in.
 
 ## Children
 
-SoundBeam is not directed at children and does not knowingly collect any data from anyone.
+SoundBeam isn't directed at children, and doesn't knowingly collect any data from anyone.
 
 ## Your choices
 
-You can revoke notification access, microphone access, Nearby devices or any other permission at any time in Android's settings. *Turn off switching* in the Headphones tab forgets the pair code and stops everything headphone switching does; each path (Bluetooth, Wi-Fi, internet relay) can also be turned off on its own. Uninstalling the app removes all of its data.
+Every permission can be taken back in Android's settings; SoundBeam then carries on without the part that needed it. *Leave* in the settings makes the phone forget the pair code, and with it your other devices. Uninstalling the phone app removes everything it stored. The Windows app keeps its settings and its log in `%LOCALAPPDATA%\SoundBeam`; delete that folder to remove them.
 
 ## Changes
 
-Changes to this policy are published in the project repository with an updated date above.
+Changes to this policy are published in the project repository, with a new date at the top.

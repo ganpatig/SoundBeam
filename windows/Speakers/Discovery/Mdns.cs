@@ -26,11 +26,24 @@ public static class Mdns
         public readonly Dictionary<string, Dictionary<string, string>> Txt = new(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, string> A = new(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, string> Source = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>How many records were read, repeats too.</summary>
+        public int Records;
+        /// <summary>Every address heard, for checks: a name can have more than one.</summary>
+        public Action<string>? OnAddress;
     }
 
-    public static List<MdnsService> Browse(IReadOnlyList<string> types, TimeSpan timeout, CancellationToken cancel = default)
+    /// <param name="soFar">Told what's complete whenever something new is, long before the search ends.</param>
+    public static List<MdnsService> Browse(IReadOnlyList<string> types, TimeSpan timeout, CancellationToken cancel = default, Action<string>? onAddress = null,
+        Action<List<MdnsService>>? soFar = null)
     {
-        var c = new Collected();
+        var c = new Collected { OnAddress = onAddress };
+        int told = 0;
+        void Tell()
+        {
+            if (soFar == null || c.Records == told) return;
+            told = c.Records;
+            soFar(Assemble(c, types).Where(s => s.Txt.Count > 0).ToList()); // the rest says what kind it is
+        }
         var senders = LocalNetwork.OpenSockets(broadcast: false);
         var sockets = senders.Select(s => s.Socket).ToList();
         Socket? shared = OpenShared5353(senders.Select(s => s.Iface.Address));
@@ -42,7 +55,11 @@ public static class Mdns
             for (int round = 0; round < 2; round++)
             {
                 foreach (var (_, s) in senders) Try(() => s.SendTo(q, groupEp));
-                LocalNetwork.Receive(sockets, timeout / 2, (d, from) => Parse(d, from.Address.ToString(), c), cancel);
+                for (int slice = 0; slice < 6; slice++)
+                {
+                    LocalNetwork.Receive(sockets, timeout / 12, (d, from) => Parse(d, from.Address.ToString(), c), cancel);
+                    Tell();
+                }
             }
             FollowUp(senders.Select(s => s.Socket).ToList(), sockets, c, types, cancel);
         }
@@ -196,6 +213,7 @@ public static class Mdns
                 int type = U16(p);
                 int rdLen = U16(p + 8);
                 int rd = p + 10;
+                c.Records++;
                 switch (type)
                 {
                     case TypePtr:
@@ -235,6 +253,7 @@ public static class Mdns
                     }
                     case TypeA when rdLen == 4:
                         c.A[name] = $"{d[rd]}.{d[rd + 1]}.{d[rd + 2]}.{d[rd + 3]}";
+                        c.OnAddress?.Invoke($"{name} is at {c.A[name]} (said by {from})");
                         break;
                 }
                 pos = rd + rdLen;

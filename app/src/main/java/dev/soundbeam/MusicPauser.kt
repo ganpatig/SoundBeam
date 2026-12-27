@@ -6,6 +6,8 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import dev.soundbeam.core.Pauser
+import kotlinx.coroutines.delay
 
 /**
  * Pauses whatever app is playing when every speaker has dropped out - the way an iPhone pauses
@@ -15,7 +17,7 @@ import android.os.Looper
  * giving it back makes them continue: exactly what happens during a phone call. Players that
  * ignore audio focus are paused through their media controls (needs notification access).
  */
-class MusicPauser(ctx: Context) {
+class MusicPauser(ctx: Context) : Pauser {
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val main = Handler(Looper.getMainLooper())
     private val attrs = AudioAttributes.Builder()
@@ -40,7 +42,7 @@ class MusicPauser(ctx: Context) {
     }
 
     @Synchronized
-    fun pause() {
+    override fun pause() {
         if (holding) return
         holding = true
         focusTaken = false
@@ -61,9 +63,20 @@ class MusicPauser(ctx: Context) {
         main.postDelayed(controlsFallback, if (granted) 800 else 0)
     }
 
+    /** Pauses the music without meaning to carry on (the speaker plays for another device now). Returns when it's quiet. */
+    override suspend fun pauseForGood() {
+        pause()
+        // Most players are quiet within a moment; those that ignore audio focus are paused through their controls a little later
+        for (i in 0 until 30) {
+            if (!am.isMusicActive) break
+            delay(50)
+        }
+        keepPaused()
+    }
+
     /** The speakers are back soon: the music continues where it stopped. */
     @Synchronized
-    fun resume() {
+    override fun resume() {
         main.removeCallbacks(controlsFallback)
         holding = false
         focus?.let { runCatching { am.abandonAudioFocusRequest(it) } }
@@ -79,7 +92,7 @@ class MusicPauser(ctx: Context) {
      * taking audio focus for good tells the paused player it should not resume by itself.
      */
     @Synchronized
-    fun keepPaused() {
+    override fun keepPaused() {
         main.removeCallbacks(controlsFallback)
         holding = false
         viaControls = false

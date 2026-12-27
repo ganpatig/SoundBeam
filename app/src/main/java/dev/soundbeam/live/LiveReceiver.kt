@@ -9,13 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import dev.soundbeam.Engine
 import dev.soundbeam.MainActivity
 import dev.soundbeam.R
@@ -27,28 +26,47 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
-/** What the "Listen to a friend" side is doing, for the UI. */
+/** What the phone that listens is doing, for the UI. */
 object LiveReceiverState {
     val listening = MutableStateFlow(false)
     val sender = MutableStateFlow<String?>(null)
-    val delayMs = MutableStateFlow(0)
+    /** Null until something plays. */
+    val timing = MutableStateFlow<LiveTiming?>(null)
     val error = MutableStateFlow<String?>(null)
 }
 
+/** How the sound fits the picture on the other device (all in ms). */
+data class LiveTiming(
+    /** From being sent to being heard. */
+    val delay: Int,
+    /** How far the sound is behind the picture; null: the other device can't say (it has an older SoundBeam). */
+    val behind: Int?,
+    /** What of it comes from the Bluetooth headphones themselves; 0 for others. */
+    val headphones: Int,
+) {
+    /** Sound that's later than this is noticed by some people (ITU-R BT.1359). */
+    val noticed get() = (behind ?: delay) > 125
+}
+
 /**
- * Receives SoundBeam Live audio and plays it with as little delay as Android allows:
- * a low-latency AudioTrack fed from a ~40 ms adaptive [JitterBuffer].
+ * Plays what a friend's device sends with as little delay as this phone and its headphones allow, and never sooner than the
+ * picture over there: see [LiveBuffer] for the network's part of it and [LiveTrack] for Android's.
  */
 class LiveReceiver(private val name: String) {
     @Volatile private var running = false
     private var audio: DatagramSocket? = null
     private var discovery: DatagramSocket? = null
-    @Volatile private var buffer: JitterBuffer? = null
-    @Volatile private var rate = 0
-    @Volatile private var channels = 2
+    @Volatile private var buffer: LiveBuffer? = null
     @Volatile private var senderAddr: InetAddress? = null
     @Volatile private var lastPacketAt = 0L
+    @Volatile private var lastSoundAt = 0L
+    /** So long after a sound is sent its picture shows (ms): the sender says it, see [LiveProtocol.TYPE_DUE]. */
+    @Volatile private var due: Int? = null
+    /** Notified when someone starts to send: until then the player sleeps. */
+    private val someone = Object()
 
     fun start() {
         running = true
@@ -72,10 +90,19 @@ class LiveReceiver(private val name: String) {
 
     fun stop() {
         running = false
+        synchronized(someone) { someone.notifyAll() }
         audio?.close()
         discovery?.close()
         LiveReceiverState.listening.value = false
+        gone()
+    }
+
+    private fun gone() {
+        senderAddr = null
+        due = null
+        buffer?.clear()
         LiveReceiverState.sender.value = null
+        LiveReceiverState.timing.value = null
     }
 
     private fun discoveryLoop() {
@@ -86,6 +113,7 @@ class LiveReceiver(private val name: String) {
                 val p = DatagramPacket(buf, buf.size)
                 s.receive(p)
                 if (p.length != LiveProtocol.PROBE.size || !buf.copyOf(p.length).contentEquals(LiveProtocol.PROBE)) continue
+                if (!LiveProtocol.isNearby(p.address)) continue
                 val reply = JSONObject().put("name", name).put("port", LiveProtocol.AUDIO_PORT).put("kind", "phone").toString().toByteArray()
                 s.send(DatagramPacket(reply, reply.size, p.address, p.port))
             } catch (_: SocketTimeoutException) {
@@ -108,100 +136,122 @@ class LiveReceiver(private val name: String) {
                 // Follow one sender at a time; a new one may take over after 2 s of silence.
                 if (senderAddr != null && senderAddr != from && now - lastPacketAt < 2000) continue
                 if (senderAddr != from) {
-                    senderAddr = from
+                    if (!LiveProtocol.isNearby(from)) continue
                     buffer?.clear()
+                    due = null
+                    senderAddr = from
                 }
                 lastPacketAt = now
                 when (pkt.type) {
-                    LiveProtocol.TYPE_INFO -> LiveReceiverState.sender.value = pkt.text ?: from.hostAddress
-                    LiveProtocol.TYPE_STOP -> {
-                        senderAddr = null
-                        buffer?.clear()
-                        LiveReceiverState.sender.value = null
-                    }
+                    LiveProtocol.TYPE_INFO -> LiveReceiverState.sender.value = pkt.text?.take(60) ?: from.hostAddress
+                    LiveProtocol.TYPE_DUE -> pkt.text?.toIntOrNull()?.let { if (it in -500..2_000) due = it }
+                    LiveProtocol.TYPE_STOP -> gone()
                     LiveProtocol.TYPE_AUDIO -> {
-                        if (pkt.sampleRate != rate || pkt.channels != channels || buffer == null) {
-                            rate = pkt.sampleRate
-                            channels = pkt.channels
-                            buffer = JitterBuffer(rate, channels)
-                        }
+                        val b = buffer?.takeIf { it.rate == pkt.sampleRate && it.channels == pkt.channels } ?: LiveBuffer(pkt.sampleRate, pkt.channels)
+                        b.push(pkt.seq, pkt.pcm)
+                        val rested = !sounds(now)
+                        buffer = b
+                        lastSoundAt = now
                         if (LiveReceiverState.sender.value == null) LiveReceiverState.sender.value = from.hostAddress
-                        buffer?.push(pkt.seq, pkt.pcm)
+                        if (rested) synchronized(someone) { someone.notifyAll() }
                     }
                 }
             } catch (_: SocketTimeoutException) {
-                if (senderAddr != null && SystemClock.elapsedRealtime() - lastPacketAt > 3000) {
-                    senderAddr = null
-                    buffer?.clear()
-                    LiveReceiverState.sender.value = null
-                }
+                if (senderAddr != null && SystemClock.elapsedRealtime() - lastPacketAt > 3000) gone()
             } catch (_: Exception) {
                 if (!running) break
             }
         }
     }
 
+    /** Something has been playing lately: after half a minute without (a paused film), the output and the headphones may rest. */
+    private fun sounds(now: Long) = senderAddr != null && buffer != null && now - lastSoundAt < 30_000
+
     private fun playLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        var track: AudioTrack? = null
-        var trackRate = 0
-        var trackChannels = 0
-        var lastReport = 0L
+        var out: LiveTrack? = null
+        var fed: LiveBuffer? = null
+        var place: Int? = null
+        var looked = 0L
         try {
             while (running) {
-                val jb = buffer
-                if (jb == null || rate == 0) {
-                    Thread.sleep(5)
+                val now = SystemClock.elapsedRealtime()
+                val from = buffer
+                if (from == null || !sounds(now)) {
+                    out?.close()
+                    out = null
+                    LiveReceiverState.timing.value = null
+                    synchronized(someone) { while (running && !sounds(SystemClock.elapsedRealtime())) someone.wait(5_000) }
                     continue
                 }
-                if (track == null || trackRate != rate || trackChannels != channels) {
-                    track?.release()
-                    track = makeTrack(rate, channels)
-                    trackRate = rate
-                    trackChannels = channels
-                    track.play()
-                }
-                val chunk = jb.pull()
-                if (chunk == null) {
-                    Thread.sleep(2)
-                } else {
-                    track.write(chunk, 0, chunk.size)
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastReport > 500) {
-                    lastReport = now
-                    val trackMs = track.bufferSizeInFrames * 1000 / maxOf(1, trackRate)
-                    LiveReceiverState.delayMs.value = jb.bufferedMs() + trackMs + 6 // + one packet
+                try {
+                    if (out == null || fed !== from) {
+                        out?.close()
+                        out = null
+                        // Called a game's sound: those are what Android hurries for, where the headphones can (from Android 14 on)
+                        out = LiveTrack(from.channels, AudioAttributes.USAGE_GAME)
+                        fed = from
+                        place = null
+                        looked = 0
+                        lags.clear()
+                        from.playAt(out.rate)
+                    }
+                    out.turn(from)
+                    if (now - looked < 500) continue
+                    looked = now
+                    // Other headphones, or none any more: a new output that suits them
+                    val d = out.device
+                    if (d != null && place != null && d.id != place) {
+                        Log.i(TAG, "listening: another output")
+                        fed = null
+                        continue
+                    }
+                    place = d?.id ?: place
+                    out.tune()
+                    line(out, from, bluetooth = d?.isBluetooth == true)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "listening: no sound output: $e")
+                    out?.close()
+                    out = null
+                    Thread.sleep(500)
                 }
             }
         } catch (_: InterruptedException) {
         } finally {
-            track?.let { runCatching { it.pause(); it.flush() }; it.release() }
+            out?.close()
         }
     }
 
-    private fun makeTrack(rate: Int, channels: Int): AudioTrack {
-        val mask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val minBuf = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
-        return AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build(),
-            )
-            .setBufferSizeInBytes(minBuf)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+    private val lags = ArrayDeque<Double>()
+
+    /** Lines the sound up with the picture as well as it goes, and says how well that is. */
+    private fun line(out: LiveTrack, from: LiveBuffer, bluetooth: Boolean) {
+        out.latency()?.let { if (lags.size == 9) lags.removeFirst(); lags.addLast(it) }
+        // Not every phone can say, and none at once: then what's usual
+        val ownPart = out.waits()
+        val lag = if (lags.isEmpty()) ownPart + (if (bluetooth) 200 else 40) else lags.sorted()[lags.size / 2]
+        val due = due
+        from.wish = if (due == null) 0.0 else due - ON_THE_WAY - lag
+        val waits = from.waits() ?: return
+        val delay = ON_THE_WAY + waits + lag
+        val now = LiveTiming(delay.roundToInt(), due?.let { (delay - it).roundToInt() }, if (bluetooth) (lag - ownPart).roundToInt().coerceAtLeast(0) else 0)
+        val shown = LiveReceiverState.timing.value
+        // A number that never stands still says less
+        if (shown == null || abs(shown.delay - now.delay) > 8 || (shown.behind == null) != (now.behind == null) || abs((shown.behind ?: 0) - (now.behind ?: 0)) > 8 ||
+            abs(shown.headphones - now.headphones) > 8) {
+            LiveReceiverState.timing.value = now
+            Log.i(TAG, "listening: heard ${now.delay} ms after it's sent (waits ${waits.roundToInt()}, output ${lag.roundToInt()} of which ${ownPart.roundToInt()} before it's taken), picture after ${due ?: "?"} ms, ${from.gaps} gaps, ${out.underruns} underruns")
+        }
+    }
+
+    private companion object {
+        const val TAG = "SoundBeam"
+        /** What a packet takes over Wi-Fi when nothing holds it up (ms). */
+        const val ON_THE_WAY = 3
     }
 }
 
-/** Keeps "Listen to a friend" running with the screen off. */
+/** Keeps listening with the screen off. */
 class LiveReceiverService : Service() {
     private var receiver: LiveReceiver? = null
     private var wifiLock: WifiManager.WifiLock? = null

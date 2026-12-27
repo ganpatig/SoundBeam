@@ -32,11 +32,16 @@ public sealed class DlnaOutput(NetDevice device) : NetOutput(device)
         _started = true;
     }
 
-    protected override void ApplyVolume(int percent) => Upnp.SetVolume(_r, percent);
+    // Its remote, its own app or another device can change the volume: UPnP only tells those who ask.
+    protected override double VolumePollSeconds => 2;
+    protected override int? ReadVolume() => Upnp.GetVolume(_r);
+    protected override void ApplyVolume(int percent) => Upnp.SetVolumeAndUnmute(_r, percent);
 
     protected override void Stop()
     {
-        if (_started) Upnp.Stop(_r);
+        if (!_started) return;
+        _started = false;
+        Upnp.StopOurs(_r, Session.Key);
     }
 }
 
@@ -64,11 +69,16 @@ public sealed class SonosOutput(NetDevice device) : NetOutput(device)
         _started = true;
     }
 
-    protected override void ApplyVolume(int percent) => Upnp.SetVolume(_r, percent);
+    // The Sonos app and the speaker's buttons can change the volume: UPnP only tells those who ask.
+    protected override double VolumePollSeconds => 2;
+    protected override int? ReadVolume() => Upnp.GetVolume(_r);
+    protected override void ApplyVolume(int percent) => Upnp.SetVolumeAndUnmute(_r, percent);
 
     protected override void Stop()
     {
-        if (_started) Upnp.Stop(_r);
+        if (!_started) return;
+        _started = false;
+        Upnp.StopOurs(_r, Session.Key);
     }
 }
 
@@ -86,6 +96,8 @@ public sealed class HeosOutput(NetDevice device) : NetOutput(device)
         c.PlayStream(_pid, Session.AacUrlFor(Device.Host));
     }
 
+    protected override double VolumePollSeconds => 2;
+    protected override int? ReadVolume() => _client?.GetVolume(_pid);
     protected override void ApplyVolume(int percent) => _client?.SetVolume(_pid, percent);
 
     protected override void Stop()
@@ -93,29 +105,59 @@ public sealed class HeosOutput(NetDevice device) : NetOutput(device)
         HeosClient? c = _client;
         _client = null;
         if (c == null) return;
-        try { c.Stop(_pid); } catch { }
+        if (!EndedBySpeaker) try { c.Stop(_pid); } catch { }
         c.Dispose();
     }
 }
 
-/// <summary>Google Cast: Default Media Receiver playing the AAC stream as a live stream.</summary>
+/// <summary>
+/// Google Cast: the Default Media Receiver plays the AAC stream as a live stream, or the lossless WAV stream when
+/// the speaker can't play AAC. The speaker fetches the stream from this PC, so a speaker that never asks for it
+/// points at Windows Firewall or the network.
+/// </summary>
 public sealed class CastOutput(NetDevice device) : NetOutput(device)
 {
     private CastClient? _client;
 
     protected override void Start()
     {
-        if (!Session.CanEncodeAac) throw new IOException("this PC has no AAC encoder");
-        var c = new CastClient(Device.Host, Device.Port);
-        c.Closed += () =>
+        var c = new CastClient(Device.Host, Device.Port, m => Session.Log($"{Device.Name}: {m}"));
+        c.Closed += (why, ended) =>
         {
-            if (!Stopping) SetState(OutputState.Failed, "disconnected by the Chromecast");
+            if (Stopping) return;
+            if (ended) End(why);
+            else SetState(OutputState.Failed, why);
         };
+        c.VolumeChanged += v => ReportVolume(v);
         c.Connect();
         _client = c;
-        c.Load(Session.AacUrlFor(Device.Host), "audio/aac", SongTitle, Session.Song?.Artist, Session.ArtworkUrlFor(Device.Host));
+        double since = Session.Now;
+        string? art = Session.ArtworkUrlFor(Device.Host);
+        try
+        {
+            if (Session.CanEncodeAac)
+            {
+                try
+                {
+                    c.Load(Session.AacUrlFor(Device.Host), "audio/aac", SongTitle, Session.Song?.Artist, art);
+                    return;
+                }
+                catch (CastException aac) when (aac.Format && !Stopping)
+                {
+                    Session.Log($"{Device.Name}: AAC refused ({aac.Message}); trying WAV");
+                }
+            }
+            c.Load(Session.WavUrlFor(Device.Host), "audio/wav", SongTitle, Session.Song?.Artist, art);
+        }
+        catch (CastException e) when (Device.Port == 8009 && Session.LastFetchBy(Device.Host) < since)
+        {
+            // A single speaker fetches the stream itself (a group's leader may be another device, hence the port check).
+            throw new CastException($"{e.Message}. It never asked this PC for the audio: check that Windows Firewall allows SoundBeam on this network");
+        }
     }
 
+    // Chromecasts tell everyone connected when their volume changes, so there's no need to ask more than once.
+    protected override int? ReadVolume() => _client is { } c ? c.Volume ?? (c.GetStatus(TimeSpan.FromSeconds(3)) != null ? c.Volume : null) : null;
     protected override void ApplyVolume(int percent) => _client?.SetVolume(percent);
 
     protected override void Stop()

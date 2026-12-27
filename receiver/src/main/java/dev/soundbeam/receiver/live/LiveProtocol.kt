@@ -35,6 +35,7 @@ object LiveProtocol {
     const val TYPE_META = 3
     private val MAGIC = byteArrayOf('S'.code.toByte(), 'B'.code.toByte(), 'L'.code.toByte(), '1'.code.toByte())
     val PROBE = "SBL1?".toByteArray()
+    private val RATES = 8_000..192_000
 
     class Packet(val type: Int, val seq: Long, val sampleRate: Int, val channels: Int, val pcm: ShortArray, val text: String?)
 
@@ -77,6 +78,7 @@ object LiveProtocol {
         return when (type) {
             TYPE_AUDIO -> {
                 val n = minOf(frames * channels, (len - HEADER) / 2)
+                if (rate !in RATES || n == 0) return null // anyone on the Wi-Fi can send one: nothing could play it
                 val pcm = ShortArray(n)
                 bb.order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until n) pcm[i] = bb.short
@@ -97,6 +99,29 @@ object LiveProtocol {
         }
         out += InetAddress.getByName("255.255.255.255")
         return out.toList()
+    }
+
+    private val NOT_LAN = listOf("rmnet", "ccmni", "v4-", "dummy", "tun", "ppp", "pdp", "ipsec", "wg")
+
+    /**
+     * Whether [a] is on a Wi-Fi, hotspot or cable network this device is on. Friends' phones and TVs are, so nobody else
+     * (on the internet, or on the mobile network) gets an answer, the device's name, or to play something here.
+     */
+    fun isNearby(a: InetAddress): Boolean {
+        if (a.isLoopbackAddress) return true
+        val ip = a.address
+        if (ip.size != 4) return false
+        fun bits(b: ByteArray) = b.fold(0) { v, x -> (v shl 8) or (x.toInt() and 0xFF) }
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { n -> runCatching { n.isUp && !n.isLoopback }.getOrDefault(false) && NOT_LAN.none { n.name.startsWith(it) } }
+                .flatMap { it.interfaceAddresses }
+                .any { ia ->
+                    val own = ia.address.address
+                    val prefix = ia.networkPrefixLength.toInt()
+                    own.size == 4 && prefix in 8..32 && (bits(own) xor bits(ip)) and (-1 shl (32 - prefix)) == 0
+                }
+        }.getOrDefault(false)
     }
 
     data class Found(val name: String, val host: String, val port: Int, val kind: String = "phone")

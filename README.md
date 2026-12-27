@@ -1,134 +1,157 @@
 # SoundBeam
 
-<p align="center"><img src="docs/demo.gif" width="320" alt="SoundBeam demo"></p>
+<p align="center"><img src="docs/soundbeam.png" width="760" alt="SoundBeam on a phone and on a PC: one list of everything that can play, each speaker with its own volume"></p>
 
-Free, open-source Android app that streams **whatever your phone is playing** (Spotify, YouTube Music, a browser, a game…) to speakers and receivers on your Wi-Fi, and lets your **Bluetooth headphones follow you** between your phone and your PC, like AirPods. No account, no ads, no subscription, no root.
+What AirPlay and AirPods do between Apple devices, for **Android and Windows**.
 
-> **Status: alpha (v0.8).** Everything compiles and the protocol primitives are verified by unit tests (SRP-6a against pysrp, ALAC decoded bit-identically by ffmpeg, bplist/TLV8 round-trips), but most back-ends have **not yet been tried on real speakers**. Bug reports with logs are very welcome.
+* **Play anything anywhere.** Whatever your phone or PC plays (Spotify, YouTube, a browser, a game…) comes out of the speakers you already have: AirPlay, Chromecast, Sonos, HEOS, DLNA, a TV. One tap, in one room or in several.
+* **Your volume keys work the speaker.** On the PC's keyboard, and on the phone with its screen on or off.
+* **Speakers and headphones move between your devices.** Tap the speaker your phone plays on, and your PC takes over. Bluetooth headphones go to whichever device starts playing.
+* **Nobody is in between.** No account, no server, no ads, no tracking. SoundBeam never uses the internet.
 
-## ⬇️ Download
+Free and open source. No root, no driver.
+
+> **Status: 1.0, new from the ground up.** Every part is tested automatically: with the real phone app on Android 15 and 17, the PC's real code, and pretend speakers that answer, drop out and get taken over like real ones. Of real speakers, only few have been tried so far: a Sonos Move 2 and an LG TV, both over AirPlay. If yours misbehaves, please [say so](https://github.com/ganpatig/SoundBeam/issues), with the log.
+
+## Download
 
 **[Download the latest version →](https://github.com/ganpatig/SoundBeam/releases/latest)**
 
-On that page, under **Assets**, tap:
+Under **Assets**:
 
-* **`SoundBeam-x.y.z.apk`** – the phone app (Android 10 or newer). This is the one most people want.
-* **`SoundBeam-Receiver-x.y.z.apk`** – optional, install on a **Fire TV / Android TV** to use it as a speaker.
-* **`SoundBeam-Windows-x.y.z.zip`** – optional, for your **Windows PC**: plays your PC's sound on the same speakers, and your headphones follow you between it and your phone (see below).
+* **`SoundBeam-x.y.z.apk`**: the phone app, for Android 10 or newer. Open it on the phone to install it; the first time, Android asks whether your browser may install apps.
+* **`SoundBeam-Windows-x.y.z.zip`**: the PC app, for Windows 10 (version 2004) or newer. Unzip it and run `SoundBeam.exe`. It needs the [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer.
+* **`SoundBeam-Receiver-x.y.z.apk`**: makes a **Fire TV or Android TV** a speaker. Only needed for those.
 
-Open the downloaded file on your phone to install it (Android will ask you to allow installs from your browser or file manager the first time).
+Use the same version on the phone and the PC: 1.0 speaks a new, encrypted language that older versions don't understand.
 
-## Screenshots
+## Using it
 
-| Pick your speakers | Playing in two rooms | Speaker settings |
-|---|---|---|
-| <img src="docs/screenshots/1-welcome.png" width="240"> | <img src="docs/screenshots/2-playing.png" width="240"> | <img src="docs/screenshots/3-speaker-settings.png" width="240"> |
-| **Sound (equalizer)** | **Extras & help** | **Dark mode** |
-| <img src="docs/screenshots/4-sound.png" width="240"> | <img src="docs/screenshots/5-more.png" width="240"> | <img src="docs/screenshots/6-dark.png" width="240"> |
-| **Watch together** | **Listening on a friend's phone** | **Headphones follow you** |
-| <img src="docs/screenshots/7-together.png" width="240"> | <img src="docs/screenshots/8-together-listening.png" width="240"> | <img src="docs/screenshots/10-headphones.png" width="240"> |
+There is one list, the same on both devices: this device, your speakers and TVs, your headphones.
 
-**On Windows**
-
-| The SoundBeam window | The taskbar pop-up |
+| Do this | and this happens |
 |---|---|
-| <img src="docs/screenshots/windows-window.png" width="480"> | <img src="docs/screenshots/windows-popup.png" width="200"> |
+| **Tap a speaker** | It plays there. If your other device was playing on it, it moves here. |
+| **Tap its +** | It joins the ones that play already. |
+| **Press a volume key** | The speaker gets louder or quieter; several keep their balance. |
+| **Drag its bar** | Only that one changes. This also works for a speaker your other device, or someone else, plays on. |
+| **Tap "This phone" or "This PC"** | The sound comes back. |
 
-## Is SoundBeam for you?
+There's no Play button in SoundBeam: play your music where you always do.
 
-**Yes, if you** have AirPlay, Chromecast, Sonos, HEOS or DLNA speakers (or a smart TV / Fire TV) and an Android phone, and want to play sound from *any* app on them – including apps that can't cast by themselves – in one room or several at once. Free, no account, no ads.
+**On the PC**, click SoundBeam's icon in the corner of the taskbar. If speakers stay silent, let SoundBeam through the firewall when it asks; the rule covers your own network only.
 
-**Probably not, if you** only use Bluetooth speakers (Android already does that), need perfect lip-sync for video (network speakers add a short delay), or only use one app that already casts to your speaker (like Spotify Connect).
+**On the phone**, open the app, or put its tile in Quick Settings and choose from anywhere. The first time you pick a speaker, Android asks whether SoundBeam may record or cast the screen. That's Android's only way to let an app hear others; SoundBeam takes the sound and never the picture. In the settings is a command that answers this question for good.
 
-## Watch together
+**To connect the two**, open the settings on the PC, and type its pair code on the phone. That's all; there's nothing to sign up for.
 
-Two people, one movie, each with their own headphones – on a plane, train or sofa. The **Together** tab picks the lowest-delay way your phones support:
+| **Phone:** playing in two rooms | Dark | From anywhere |
+|---|---|---|
+| <img src="docs/screenshots/1-playing.png" width="240"> | <img src="docs/screenshots/2-dark.png" width="240"> | <img src="docs/screenshots/3-anywhere.png" width="240"> |
+| **Speakers on other devices** | **Settings** | **Equalizer** |
+| <img src="docs/screenshots/4-other-devices.png" width="240"> | <img src="docs/screenshots/5-settings.png" width="240"> | <img src="docs/screenshots/7-equalizer.png" width="240"> |
 
-1. **Two headphones on one phone** – Samsung *Dual Audio* or Android *Audio sharing* (LE Audio). The phone does it itself with no extra delay; SoundBeam detects which one you have and opens the right screen in one tap.
-2. **Your friend's phone** – works on any Android phone with any headphones. SoundBeam streams the movie's sound to your friend's phone with **SoundBeam Live**, a tiny UDP protocol made for this: raw audio in ~6 ms packets and a self-adjusting ~40 ms buffer (AirPlay, Chromecast and DLNA buffer whole seconds). Works over Wi-Fi or your phone's hotspot.
+| **PC:** the list | Dark | A volume key was pressed |
+|---|---|---|
+| <img src="docs/screenshots/windows-light.png" width="280"> | <img src="docs/screenshots/windows-dark.png" width="280"> | <img src="docs/screenshots/windows-volume.png" width="220"> |
 
 ## Headphones follow you
 
-Like AirPods between an iPhone and a Mac, for **any** Bluetooth headphones (or a Bluetooth speaker), between your Android phone and your Windows PCs. Press play on another device and the headphones move there; a call on the phone brings them to the phone. Headphones with *dual connection* (multipoint, often a switch in their own app) stay connected to both devices and switch in about a second; others are handed over: one device lets go, the other connects (2–5 s).
+Bluetooth headphones you wear go to the device that starts playing. A call always comes first. Loudspeakers never move by themselves, only when you tap them.
 
-1. On your PC, unzip `SoundBeam-Windows-x.y.z.zip` and run `SoundBeam.exe` (it needs the [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer). It sits in the taskbar corner; click it, then the gear, and the **Headphones** page shows a pair code.
-2. On the phone, open the **Headset** tab and type that code. Pair your headphones with each device once, in normal Bluetooth settings.
+* Headphones that hold two connections at once (*dual connection*, *multipoint*, often a switch in their own app) change over in about a second. For others, one device lets go and the other connects, which takes 2 to 5 seconds.
+* Pair the headphones with each device once, in the normal Bluetooth settings.
+* Your devices talk over your Wi-Fi, and with short Bluetooth messages where there is none.
+* **GitHub or Google Play:** to make headphones with a single connection let go, a phone has to switch its Bluetooth off and on. The version from GitHub may do that. Apps from Google Play may not, so there you disconnect such headphones yourself.
+* iPhones and iPads can't take part: iOS doesn't let apps move Bluetooth connections.
 
-Your devices reach each other over Bluetooth LE first (short signed advertisements, the way Apple's Continuity works), with the same Wi-Fi (UDP 47810) and an end-to-end encrypted internet relay ([ntfy](https://ntfy.sh)) as backups; every message is signed with the pair code. It's built to be light on battery: nothing runs until you set it up, scanning is low-power while the screen is off and nothing plays, the internet relay rests while the phone is idle on mobile data, everything speeds up only around a switch, and the sound you stream to speakers never pulls the headphones over.
+## Watch together
 
-* **GitHub vs Google Play:** the GitHub APK may restart Bluetooth, which is how a phone makes headphones that connect to one device at a time let go. Apps on Google Play may not, so the Play version moves multipoint headphones by itself and asks you to disconnect the others in Bluetooth settings.
-* **Coming from BlueHop?** SoundBeam replaces it. The Windows app takes over BlueHop's settings and its place in the taskbar by itself. On the phone, uninstall BlueHop (SoundBeam offers to) and type your pair code once.
-* iPhone and iPad can't take part: iOS gives apps no control over Bluetooth connections.
+Two people, one movie, each with their own headphones, on a plane, a train or the sofa. Tap the two people at the top of the phone app:
 
-## Your PC's sound on speakers
+1. **Two headphones on one phone:** Samsung's *Dual Audio* or Android's *Audio sharing*. The phone does it without any delay; SoundBeam finds out which one you have and opens it.
+2. **Your friend's phone:** SoundBeam sends the sound straight to it, over Wi-Fi or your phone's hotspot. This works with a film on the PC too: a phone that listens shows up in the PC's list.
 
-The Windows app plays whatever your PC plays on the same speakers as the phone: AirPlay 1 and 2, Chromecast, Sonos, HEOS, DLNA, AriaCast, a TV with SoundBeam Receiver, and a friend's phone, several at once. Click its icon in the taskbar corner, pick **Speakers**, switch speakers on and press **Play**.
+The phone that listens says how well it fits the picture. How well depends mostly on the headphones:
 
-* Each speaker has its own volume. Windows' volume keys move them all together, and the PC itself goes quiet while they play (an option on the **Speakers** page turns that off).
-* The song, artist and cover show on speakers and TVs that can show them, from any app in Windows' media controls.
-* Speakers that drop out reconnect by themselves. While all of them are gone your music pauses, as on the phone.
-* In the window, the arrow next to a speaker sets its delay and connection type, the **Sound** page has the equalizer and the AirPlay buffer, and an option gives a link to listen in a browser or VLC. The record button saves what plays to `Music\SoundBeam` as WAV.
-* Speakers fetch the sound from the PC, so let SoundBeam through the firewall when its **Settings** page asks (local network only).
-* Not on Windows yet: automatic sync with the microphone. Set each speaker's delay by ear instead.
+| Your friend listens with | You listen with | |
+|---|---|---|
+| Wired headphones, or the phone's speaker | anything | in step with a film on the PC |
+| Bluetooth headphones | Bluetooth headphones | in step: the picture waits for yours, and SoundBeam lines your friend's phone up with it |
+| Bluetooth headphones | speakers or wired headphones | late, by what the headphones take: 0.1 to 0.3 seconds. No app can change that, since the picture doesn't wait for them |
 
-## What it does
+With a film on a phone, add 0.1 seconds to each: Android hands other apps' sound on that slowly. Two headphones on that one phone (1) fit better then.
 
-| Feature | Status |
-|---|---|
-| System-audio capture of other apps (Android 10+) | ✅ |
-| **AirPlay 2** (HomePod incl. stereo pairs, AirPlay 2 speakers, Roku, Sonos AP2): transient pairing, PIN pairing for Apple TV, encrypted control + audio | ✅ written, unit-tested, not yet tried on hardware |
-| **AirPlay 1 / RAOP** (AirPort Express, older receivers), lossless ALAC | ✅ written, ALAC verified with ffmpeg |
-| AirPlay multiroom sync (shared RTP/NTP timeline) | ✅ |
-| **Chromecast / Google Cast** (Cast v2, Default Media Receiver, AAC live stream) | ✅ written, not yet tried on hardware |
-| **Sonos** (UPnP radio stream + ICY titles) | ✅ written, not yet tried on hardware |
-| **HEOS** (Denon/Marantz, HEOS CLI `play_stream`) | ✅ written, not yet tried on hardware |
-| **DLNA / UPnP** renderers (WAV) | ✅ |
-| **AriaCast** (Music Assistant AriaCast Receiver, AriaCast servers) | ✅ written per the published spec |
-| **Fire TV / Android TV** via the bundled **SoundBeam Receiver** app (AriaCast receiver, TV launcher, starts on boot) | ✅ written, not yet tried on hardware |
-| **Automatic sync**: one tap plays test chirps on each speaker, listens with the phone microphone and lines up every speaker type | ✅ |
-| **Stays connected like AirPlay**: speakers that drop out (Wi-Fi lost, out of range, restarted) reconnect by themselves; if every speaker is gone the music pauses, carries on when they are back within 30 s, and SoundBeam stops by itself after 5 minutes | ✅ tested in a simulated session, not yet on hardware |
-| Add/remove receivers while playing, per-receiver volume/mute and sync delay, AirPlay latency setting | ✅ |
-| Cover art & metadata (notification access): AirPlay DMAP/artwork/progress, Cast/DLNA at start, Sonos/VLC via ICY, AriaCast live | ✅ |
-| HTTP stream (`/stream.wav`, `/stream.aac`), save to WAV, 10-band EQ | ✅ |
-| **Windows**: the PC's sound on all of the above, Windows' volume keys, song info, reconnecting, EQ, recording | ✅ written, unit-tested, not yet tried on hardware |
+This sound isn't encrypted: on a Wi-Fi you share with strangers, someone with the right tools could listen in. Your own hotspot is private.
 
-Not every app allows its audio to be captured: apps that opt out of Android's playback capture (or play DRM-protected audio) come through silent. That is an Android restriction and applies to any app using this API.
+## What it plays on
+
+| | How | Tried on real ones |
+|---|---|---|
+| **AirPlay 2**: HomePod, Apple TV, Sonos, many speakers, TVs and receivers | encrypted; several in step | LG TV |
+| **AirPlay 1**: AirPort Express, older speakers and receivers | lossless | Sonos Move 2 |
+| **Chromecast, Google Nest** | AAC | not yet |
+| **Sonos** without AirPlay | AAC | not yet |
+| **HEOS** (Denon, Marantz) | AAC | not yet |
+| **DLNA** TVs and receivers | lossless | not yet |
+| **Music Assistant** (AriaCast) | lossless | not yet |
+| **Fire TV, Android TV** with SoundBeam Receiver | lossless | not yet |
+
+Speakers of different kinds can play together. *Play in step* in the settings lines them up by ear, with a few chirps and the microphone. Speakers that drop out come back by themselves; when all are gone, your music pauses, and carries on if they're back within half a minute.
+
+Also in the settings: an equalizer, the delay and the kind of connection of each speaker, a link to listen in a browser, and recording to a WAV file.
+
+## What it can't do
+
+* **Some apps stay silent.** Android lets apps forbid that others hear them; mostly those that show films do.
+* **Speakers are late.** They keep half a second or more in reserve so the music doesn't stutter. For films, headphones are better, and *Watch together* for two.
+* **Your speakers don't show up in Windows' own list of sound devices.** That takes a driver signed by Microsoft. SoundBeam's list is its own icon next to the clock.
+* **While SoundBeam plays on a speaker, the phone itself is silent.** A few apps pause then, like Spotify's free version during ads; the settings have a switch for that.
+* **Holding a volume key with the phone's screen off** moves one step on Android 15. Newer versions go on.
+
+## Privacy and security
+
+* Your devices find each other on your own network and talk to each other directly. Everything they say is encrypted (AES-256-GCM) with keys made from the pair code. There's no server, so there's nobody to ask for your data.
+* The sound goes to the speakers you tap, and nowhere else. AirPlay 2 encrypts it. The other kinds don't offer that; their stream has a secret address that is new every time.
+* Android's permissions are asked for when they're needed, and each is optional except the one to hear other apps. Location is only for Android 10 and 11, which don't allow Bluetooth messages without it.
+* The [privacy policy](docs/PRIVACY.md) has the details.
+
+## Battery
+
+Nothing runs on a timer while nothing plays. On a PC, a program that keeps its sound open has its level looked at once a second. SoundBeam looks for speakers while its list is open, and listens for your other devices only while it holds something they may want.
 
 ## How it works
 
 ```
- other apps ──► AudioPlaybackCapture ──► 10-band EQ ──┬─► HttpStreamServer ──► DLNA renderers (via SetAVTransportURI + Play)
-                (CaptureService)                       │                  └─► VLC / any HTTP client
-                                                       └─► WavFileSink
+ other apps ──► captured sound ──► equalizer ──┬──► AirPlay       (one clock for all of them)
+                                               ├──► Chromecast, Sonos, HEOS, DLNA   (each fetches a stream)
+                                               └──► TV app, a friend's phone        (sent directly)
+
+ volume keys, sliders ──► one volume per speaker ◄── the speaker's own buttons, its app, your other devices
+
+ phone ◄──────── encrypted: Wi-Fi, or short Bluetooth messages ────────► PC
 ```
 
-* `CaptureService`: foreground service, owns the `MediaProjection` + `AudioRecord`, 44.1 kHz stereo 16-bit.
-* `audio/Equalizer`: RBJ peaking biquads (31 Hz – 16 kHz), software, applies to every output.
-* `net/Dlna.kt`: SSDP multicast discovery, device-description parsing, minimal UPnP SOAP client.
-* `net/HttpStreamServer`: endless-WAV HTTP server with a bounded per-client queue (slow clients drop audio rather than stalling the capture).
-
-DLNA renderers buffer several seconds, so expect a few seconds of latency. Mixed receivers will not be sample-synchronised.
+[docs/DESIGN.md](docs/DESIGN.md) explains the plan behind it: the rules both apps follow, how the volume keys reach a speaker without a driver, and why there is no account.
 
 ## Build
 
-Requires JDK 17 and the Android SDK (API 35). Two APKs are built: `app` (the sender, Android 10+) and `receiver` (SoundBeam Receiver for Fire TV / Android TV, Android 5.1+).
+**Phone and TV app:** JDK 17 and the Android SDK (API 36).
 
 ```bash
 ./gradlew assembleDebug testDebugUnitTest
 ```
 
-APKs land in `app/build/outputs/apk/debug/` and `receiver/build/outputs/apk/debug/`. The Google Play build is `./gradlew bundleRelease -PplayAppId=com.Soundbeam` (it targets API 36; the GitHub build targets 32, see *Headphones follow you*).
+The APKs land in `app/build/outputs/apk/debug/` and `receiver/build/outputs/apk/debug/`. The version for Google Play is `./gradlew bundleRelease -PplayAppId=com.Soundbeam`; it targets API 36, the one for GitHub 32 (see *Headphones follow you*).
 
-The Windows app (WPF, .NET 10) is in `windows/`: `dotnet publish windows -c Release -r win-x64 -o dist/SoundBeam-Windows`. `dotnet test windows-tests` runs its tests. `SoundBeam.exe --list | --connect <name|MAC> | --disconnect <name|MAC>` tests the Bluetooth control from a console, `SoundBeam.exe --speakers-scan out.txt` lists the speakers it finds without playing anything, and `SoundBeam.exe --demo-window <folder>` saves pictures of every page with made-up devices. GitHub Actions builds it on every push (see `.github/workflows/build.yml`).
+**PC app** (WPF, .NET 10):
 
-## Using it
+```bash
+dotnet test windows-tests -c Release
+dotnet publish windows -c Release -r win-x64 -o dist/SoundBeam-Windows
+```
 
-1. Open SoundBeam – it finds the speakers on your Wi-Fi automatically.
-2. Tap the speakers you want (each speaker shows up once, even if it supports several connection types).
-3. Press **Play** and accept Android's prompt (Android calls it screen recording; SoundBeam only uses the sound).
-4. Play music, podcasts or videos in any app.
-
-Each speaker card has its own volume slider. Tap **⋮** on a speaker to change how it connects or to line it up with other speakers. The **Sound** tab has an equalizer; **More** has song-title display, latency, a browser/VLC link, recording and help.
+`SoundBeam.exe --speakers-scan out.txt` lists the speakers it finds without playing anything. `SoundBeam.exe --demo-window <folder>` draws every window with made-up devices. GitHub Actions builds and tests everything on each push (`.github/workflows/build.yml`).
 
 ## Clean-room statement
 
@@ -136,7 +159,7 @@ SoundBeam is an independent implementation written from public documentation: th
 
 ## Contributing
 
-Protocol back-ends are small, self-contained "sinks"/controllers, which makes new ones a good first contribution (AirPlay RAOP, Cast v2, Sonos UPnP extensions, AriaCast). Open an issue first so work isn't duplicated.
+Each kind of speaker is a small part of its own (`app/src/main/java/dev/soundbeam/outputs`, `windows/Speakers/Streaming`), which makes a new one a good first contribution. Please open an issue first, so nobody does the same work twice.
 
 ## License
 

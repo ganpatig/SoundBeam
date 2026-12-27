@@ -40,13 +40,12 @@ import dev.soundbeam.sync.AutoSync
 import dev.soundbeam.sync.SyncState
 import kotlinx.coroutines.launch
 
-/** "Sync speakers automatically" – shown while playing on two or more kinds of speakers. */
+/** Lines speakers up by ear: shown while two or more kinds of speakers play. */
 @Composable
-fun SyncCard() {
+fun SyncCard(change: Int) {
     val ctx = LocalContext.current
     val sync by AutoSync.state.collectAsState()
-    val states by Engine.outputStates.collectAsState()
-    val groups = remember(states) { AutoSync.groups() }
+    val groups = remember(change) { AutoSync.groups() }
     var confirm by remember { mutableStateOf(false) }
 
     if (groups.size < 2 && sync is SyncState.Idle) return
@@ -60,7 +59,7 @@ fun SyncCard() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(R.drawable.ic_sync), null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
-                Text("Sync speakers automatically", style = MaterialTheme.typography.titleMedium)
+                Text("Play in step", style = MaterialTheme.typography.titleMedium)
             }
             Spacer(Modifier.height(6.dp))
             when (val s = sync) {
@@ -98,7 +97,7 @@ fun SyncCard() {
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "Wireless delays can change when a speaker reconnects – sync again if it ever sounds off.",
+                        "Wireless delays can change when a speaker reconnects, so sync again if it ever sounds off.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

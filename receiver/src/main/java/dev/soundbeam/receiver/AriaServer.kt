@@ -3,10 +3,12 @@ package dev.soundbeam.receiver
 import android.media.AudioManager
 import org.java_websocket.WebSocket
 import org.java_websocket.drafts.Draft
+import org.java_websocket.drafts.Draft_6455
 import org.java_websocket.exceptions.InvalidDataException
 import org.java_websocket.framing.CloseFrame
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.handshake.ServerHandshakeBuilder
+import org.java_websocket.protocols.Protocol
 import org.java_websocket.server.WebSocketServer
 import org.json.JSONObject
 import java.net.InetSocketAddress
@@ -21,7 +23,7 @@ class AriaServer(
     port: Int,
     private val player: PcmPlayer,
     private val audioManager: AudioManager,
-) : WebSocketServer(InetSocketAddress(port)) {
+) : WebSocketServer(InetSocketAddress(port), 1, listOf(Draft_6455(emptyList(), listOf(Protocol("")), MAX_MESSAGE))) {
 
     @Volatile private var audioConn: WebSocket? = null
     private val controls = CopyOnWriteArraySet<WebSocket>()
@@ -40,6 +42,9 @@ class AriaServer(
         conn: WebSocket, draft: Draft, request: ClientHandshake,
     ): ServerHandshakeBuilder {
         val path = request.resourceDescriptor.substringBefore('?')
+        // Browsers always say which page is asking, apps have none: no web page gets to play here or turn the volume up
+        if (request.hasFieldValue("Origin")) throw InvalidDataException(CloseFrame.POLICY_VALIDATION, "Not for web pages")
+        if (connections.size > MAX_CONNECTIONS) throw InvalidDataException(CloseFrame.TRY_AGAIN_LATER, "Too many connections")
         if (path == "/audio" && audioConn?.isOpen == true) {
             throw InvalidDataException(CloseFrame.POLICY_VALIDATION, "Another sender is already streaming")
         }
@@ -129,7 +134,8 @@ class AriaServer(
             "update" -> {
                 val d = j.optJSONObject("data") ?: JSONObject()
                 synchronized(this) {
-                    d.keys().forEach { k -> metadata.put(snake(k), d.get(k)) }
+                    for (k in d.keys()) if (snake(k) in FIELDS) metadata.put(snake(k), d.get(k).let { if (it is String) it.take(1000) else it })
+                    metadata.put("artwork_url", ownCover(metadata.optString("artwork_url"), conn.remoteSocketAddress?.address) ?: JSONObject.NULL)
                 }
                 conn.send(JSONObject().put("type", "ack").put("success", true).toString())
                 publishMetadata()
@@ -184,6 +190,13 @@ class AriaServer(
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val idx = (percent.coerceIn(0, 100) * max + 50) / 100
         runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0) }
+    }
+
+    private companion object {
+        /** Sound comes in frames of 4 KB, and the rest is smaller. */
+        const val MAX_MESSAGE = 256 * 1024
+        const val MAX_CONNECTIONS = 32
+        val FIELDS = setOf("title", "artist", "album", "artwork_url", "duration_ms", "position_ms", "is_playing")
     }
 
     override fun onError(conn: WebSocket?, ex: Exception) {

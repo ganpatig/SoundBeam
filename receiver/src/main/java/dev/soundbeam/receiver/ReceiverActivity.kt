@@ -14,6 +14,8 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
@@ -92,17 +94,43 @@ class ReceiverActivity : Activity() {
         loadArt(if (s.playing) s.artworkUrl else null)
     }
 
+    /** A cover of a sensible size, or null. */
+    private fun cover(url: String): Bitmap? {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 5_000
+        c.readTimeout = 5_000
+        c.instanceFollowRedirects = false // it would lead somewhere else than the sender
+        val data = try {
+            val out = ByteArrayOutputStream()
+            c.inputStream.use { i ->
+                val b = ByteArray(16 * 1024)
+                while (true) {
+                    val n = i.read(b)
+                    if (n < 0) break
+                    out.write(b, 0, n)
+                    if (out.size() > 5_000_000) return null
+                }
+            }
+            out.toByteArray()
+        } finally {
+            c.disconnect()
+        }
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, o)
+        o.inSampleSize = maxOf(1, maxOf(o.outWidth, o.outHeight) / 1200)
+        o.inJustDecodeBounds = false
+        return BitmapFactory.decodeByteArray(data, 0, data.size, o)
+    }
+
     private fun loadArt(url: String?) {
         if (url == shownArtUrl) return
         shownArtUrl = url
-        if (url == null || !url.startsWith("http")) {
+        if (url == null) {
             art.setImageResource(R.drawable.ic_launcher_foreground)
             return
         }
         thread(isDaemon = true) {
-            val bmp: Bitmap? = runCatching {
-                URL(url).openStream().use { BitmapFactory.decodeStream(it) }
-            }.getOrNull()
+            val bmp = runCatching { cover(url) }.getOrNull()
             runOnUiThread { if (shownArtUrl == url && bmp != null) art.setImageBitmap(bmp) }
         }
     }

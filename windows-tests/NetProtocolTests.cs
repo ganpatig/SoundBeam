@@ -395,6 +395,66 @@ public class NetProtocolTests
         Assert.Equal("192.168.1.30", c.A["kitchen.local"]);
     }
 
+    /// <summary>
+    /// A Sonos Move 2 (its real mDNS records) is listed once, as AirPlay 2 with its AirPlay 1 port, and plays over
+    /// AirPlay 1, as the phone does. Other AirPlay 2 speakers keep AirPlay 2.
+    /// </summary>
+    [Fact]
+    public void SonosPlaysOverAirPlay1()
+    {
+        const string features = "0x445F8A00,0x801C340";
+        var sonos = new List<MdnsService>
+        {
+            new("_airplay._tcp.local", "Move 2", "192.168.1.62", 7000, new Dictionary<string, string>
+            {
+                ["deviceid"] = "02:AB:5C:11:22:33", ["features"] = features, ["model"] = "Move 2", ["manufacturer"] = "Sonos",
+            }),
+            new("_raop._tcp.local", "02AB5C112233@Move 2", "192.168.1.62", 7000, new Dictionary<string, string>
+            {
+                ["ft"] = features, ["am"] = "Move 2", ["et"] = "0,4", ["cn"] = "0,1",
+            }),
+        };
+        NetDevice move = Assert.Single(NetworkDiscovery.AirPlay(sonos));
+        Assert.Equal(NetProtocol.AirPlay2, move.Protocol);
+        Assert.Equal("7000", move.TxtValue("raopport"));
+        Assert.True(AirPlayOutput.PrefersAirPlay1(move));
+
+        // Without an AirPlay 1 service there's nothing to fall back on
+        Assert.False(AirPlayOutput.PrefersAirPlay1(Assert.Single(NetworkDiscovery.AirPlay(sonos.Take(1).ToList()))));
+
+        var tv = new List<MdnsService>
+        {
+            new("_airplay._tcp.local", "Living Room TV", "192.168.1.105", 7000, new Dictionary<string, string>
+            {
+                ["deviceid"] = "02:AB:5C:77:88:99", ["features"] = features, ["model"] = "OLED65C8PUA", ["manufacturer"] = "LG Electronics",
+            }),
+            new("_raop._tcp.local", "02AB5C778899@Living Room TV", "192.168.1.105", 7000, new Dictionary<string, string> { ["ft"] = features }),
+        };
+        Assert.False(AirPlayOutput.PrefersAirPlay1(Assert.Single(NetworkDiscovery.AirPlay(tv))));
+    }
+
+    /// <summary>
+    /// An AirPlay speaker's delay is the AirPlay buffer plus its own delay setting. Without the buffer, sync packets
+    /// told it to play each frame the moment it was captured: every packet came too late and the speaker stayed
+    /// silent while showing "Playing". Outputs that hand audio over as it comes get only their own setting.
+    /// </summary>
+    [Fact]
+    public void AirPlayDelayIncludesTheBuffer()
+    {
+        using var session = new NetworkSession(new NetworkSessionOptions
+        {
+            Clock = () => 0,
+            Identity = PairingIdentity.Create(),
+            AirPlayBufferSeconds = 0.5,
+        });
+        var none = new Dictionary<string, string>();
+        // Nothing listens on port 9 here: the outputs fail to connect in the background, which doesn't matter.
+        NetOutput airplay = session.Add("a", new NetDevice("airplay:1", "A", NetProtocol.AirPlay, "127.0.0.1", 9, none), 50, 0.2);
+        NetOutput live = session.Add("b", new NetDevice("live:1", "B", NetProtocol.Live, "127.0.0.1", 9, none), 50, 0.2);
+        Assert.Equal(0.7, airplay.DelaySeconds, 6);
+        Assert.Equal(0.2, live.DelaySeconds, 6);
+    }
+
     // ------------------------------------------------------------------ SoundBeam Live
 
     [Fact]
@@ -412,6 +472,23 @@ public class NetProtocolTests
         byte[] info = LiveProtocol.Encode(LiveProtocol.TypeInfo, 0, 44100, 2, default, 0, text: "Living room PC");
         Assert.Equal("Living room PC", LiveProtocol.Decode(info)!.Text);
         Assert.Null(LiveProtocol.Decode(new byte[20]));
+    }
+
+    [Fact]
+    public void LiveNonsenseIsIgnored()
+    {
+        foreach (int rate in new[] { 0, -1, 7_999, 192_001, int.MaxValue, int.MinValue })
+            Assert.Null(LiveProtocol.Decode(LiveProtocol.Encode(LiveProtocol.TypeAudio, 1, rate, 2, new short[512], 256)));
+        Assert.Null(LiveProtocol.Decode(LiveProtocol.Encode(LiveProtocol.TypeAudio, 1, 44100, 2, new short[512], 0)));
+        var r = new Random(1);
+        for (int i = 0; i < 20_000; i++)
+        {
+            var b = new byte[r.Next(5, 1500)];
+            r.NextBytes(b);
+            "SBL1"u8.CopyTo(b);
+            b[4] = (byte)r.Next(5);
+            if (LiveProtocol.Decode(b) is { Type: LiveProtocol.TypeAudio } p) Assert.True(p.SampleRate is >= 8_000 and <= 192_000 && p.Pcm.Length > 0);
+        }
     }
 
     [Fact]

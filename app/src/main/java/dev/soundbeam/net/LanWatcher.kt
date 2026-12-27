@@ -14,25 +14,25 @@ import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Follows the phone's Wi-Fi and Ethernet networks while streaming.
+ * Follows the phone's Wi-Fi and Ethernet networks while a speaker plays.
  *
- * [onLost] gets the local networks that just went away (Wi-Fi dropped, out of range, or the
- * phone's address changed): speakers there can't be reached any more. [onBack] fires when a
- * network is usable again, so speakers are reconnected at once rather than at the next retry.
- * A phone hotspot isn't one of these networks, so speakers on it are never affected.
+ * [changed] is called when local networks went away (Wi-Fi dropped, out of range, or the phone's address changed), so
+ * speakers there are gone at once, and when a network is usable again, so they're reconnected at once. [localSubnets] says
+ * which networks there are. A phone hotspot isn't one of the networks that go, so speakers on it are never affected.
  */
-class LanWatcher(ctx: Context, private val onLost: (List<Subnet>) -> Unit, private val onBack: () -> Unit) {
+class LanWatcher(ctx: Context, private val changed: () -> Unit) {
     private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val main = Handler(Looper.getMainLooper())
     private val subnets = ConcurrentHashMap<Network, List<Subnet>>()
     private val validated = ConcurrentHashMap.newKeySet<Network>()
-    private val backSoon = Runnable { onBack() }
+    private val backSoon = Runnable { changed() }
     @Volatile private var running = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
             val now = v4(lp)
             val before = subnets.put(network, now).orEmpty()
+            lost.removeAll(now.toSet())
             val gone = before.filter { it !in now }
             if (gone.isNotEmpty()) report(gone)
             if (now.any { it !in before }) {
@@ -59,13 +59,14 @@ class LanWatcher(ctx: Context, private val onLost: (List<Subnet>) -> Unit, priva
         if (!running) return
         // A subnet another network still has (Wi-Fi and Ethernet at once) is not lost
         val still = subnets.values.flatten().toSet()
-        gone.filter { it !in still }.takeIf { it.isNotEmpty() }?.let(onLost)
+        // Its interface can keep the address for a moment longer
+        if (lost.addAll(gone.filter { it !in still })) changed()
     }
 
     private fun back() {
         if (!running) return
         main.removeCallbacks(backSoon)
-        onBack()
+        changed()
     }
 
     fun start() {
@@ -80,11 +81,15 @@ class LanWatcher(ctx: Context, private val onLost: (List<Subnet>) -> Unit, priva
 
     fun stop() {
         running = false
+        lost.clear()
         main.removeCallbacks(backSoon)
         runCatching { cm.unregisterNetworkCallback(callback) }
     }
 
     companion object {
+        /** Networks that just went away, while [LanWatcher] follows them. */
+        private val lost: MutableSet<Subnet> = ConcurrentHashMap.newKeySet()
+
         private fun v4(lp: LinkProperties): List<Subnet> = lp.linkAddresses.mapNotNull { la ->
             (la.address as? Inet4Address)?.takeIf { !it.isLoopbackAddress }?.let { Subnet.of(it.address, la.prefixLength) }
         }
@@ -92,17 +97,17 @@ class LanWatcher(ctx: Context, private val onLost: (List<Subnet>) -> Unit, priva
         private val MOBILE = listOf("rmnet", "ccmni", "v4-", "dummy", "tun", "ppp", "pdp")
 
         /**
-         * The IPv4 networks the phone can reach directly right now, from its network interfaces:
-         * Wi-Fi, Ethernet and the phone's own hotspot - not mobile data or VPNs.
+         * The IPv4 networks the phone can reach directly right now, from its network interfaces: Wi-Fi, Ethernet, the
+         * phone's own hotspot and the phone itself - not mobile data or VPNs.
          */
         fun localSubnets(): List<Subnet> = runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                .filter { nif -> runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false) && MOBILE.none { nif.name.startsWith(it) } }
+                .filter { nif -> runCatching { nif.isUp }.getOrDefault(false) && MOBILE.none { nif.name.startsWith(it) } }
                 .flatMap { nif ->
                     nif.interfaceAddresses.mapNotNull { ia ->
                         (ia.address as? Inet4Address)?.let { Subnet.of(it.address, ia.networkPrefixLength.toInt()) }
                     }
-                }
+                }.filter { it !in lost }
         }.getOrDefault(emptyList())
     }
 }

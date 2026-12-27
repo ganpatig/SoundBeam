@@ -10,9 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -38,20 +36,14 @@ private val PRESET_NAMES = mapOf("Flat" to "Off")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SoundScreen() {
+fun SoundScreen(back: () -> Unit) {
     val gains by Engine.eqGains.collectAsState()
     val activePreset = Equalizer.PRESETS.entries.firstOrNull { it.value == gains }?.key
 
-    Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Sound", style = MaterialTheme.typography.headlineMedium)
+    SubPage("Equalizer", back) {
         Text(
-            "Shape how everything sounds on all your speakers – for example more bass for a small speaker, " +
-                "or clearer voices for podcasts.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            "Shapes everything SoundBeam plays on speakers: more bass for a small one, or clearer voices for podcasts.", Modifier.padding(horizontal = 8.dp),
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
         Card(
@@ -60,7 +52,7 @@ fun SoundScreen() {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(20.dp)) {
-                SectionTitle("Quick settings")
+                Text("Presets", Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.titleMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Equalizer.PRESETS.forEach { (name, values) ->
                         FilterChip(
@@ -77,9 +69,7 @@ fun SoundScreen() {
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
             Column(Modifier.padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        SectionTitle("Fine-tune")
-                    }
+                    Text("Fine-tune", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { Engine.setEq(List(10) { 0f }) }, enabled = activePreset != "Flat") { Text("Reset") }
                 }
                 Equalizer.FREQS.forEachIndexed { i, hz ->
@@ -107,7 +97,7 @@ fun SoundScreen() {
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Values are in decibels. Small changes go a long way – big boosts can make loud music distort.",
+                    "Values are in decibels. Small changes go a long way; big boosts can make loud music distort.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(end = 8.dp),

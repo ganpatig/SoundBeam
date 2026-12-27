@@ -39,11 +39,9 @@ public sealed record NetDevice(
 /// Sonos's own protocol; a Denon receiver over AirPlay, HEOS and DLNA. It is listed once, connected
 /// the best way by default, and the user can pick another way if that one misbehaves.
 /// </summary>
-public sealed record NetSpeaker(string Key, string Name, IReadOnlyList<NetDevice> Options)
+/// <param name="Id">The id its settings are kept under: "net:" and the address it was first seen at.</param>
+public sealed record NetSpeaker(string Id, string Name, IReadOnlyList<NetDevice> Options)
 {
-    /// <summary>Stable id used for settings: "net:" + host.</summary>
-    public string Id => "net:" + Key;
-
     public NetDevice Choose(string? preferredDeviceId) =>
         Options.FirstOrDefault(o => o.Id == preferredDeviceId) ?? Options[0];
 
@@ -69,12 +67,13 @@ public static class NetSpeakers
     public static string GroupKey(NetDevice d) =>
         d.Protocol == NetProtocol.Cast && d.Port != 8009 ? $"{d.Host}:{d.Port}" : d.Host;
 
-    public static List<NetSpeaker> Group(IEnumerable<NetDevice> devices) =>
+    /// <param name="idOf">The id of the speaker at an address, for one that's known already.</param>
+    public static List<NetSpeaker> Group(IEnumerable<NetDevice> devices, Func<string, string?>? idOf = null) =>
         devices.GroupBy(GroupKey).Select(g =>
         {
             var sorted = g.OrderBy(d => Array.IndexOf(DefaultOrder, d.Protocol)).ToList();
             string name = g.OrderBy(d => Array.IndexOf(NameOrder, d.Protocol)).First().Name;
-            return new NetSpeaker(g.Key, CleanName(name), sorted);
+            return new NetSpeaker(idOf?.Invoke(g.Key) ?? "net:" + g.Key, CleanName(name), sorted);
         }).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
 
     /// <summary>Sonos UPnP names look like "192.168.1.20 - Sonos Move 2 - RINCON_..."; keep the readable part.</summary>

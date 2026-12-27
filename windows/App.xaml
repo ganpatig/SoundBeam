@@ -49,14 +49,6 @@
                 <Setter Property="Margin" Value="0,0,0,4" />
             </Style>
 
-            <!-- Small pill, e.g. "Has headphones" -->
-            <Style x:Key="Pill" TargetType="Border">
-                <Setter Property="Background" Value="{DynamicResource AccentFillColorDefaultBrush}" />
-                <Setter Property="CornerRadius" Value="10" />
-                <Setter Property="Padding" Value="8,2" />
-                <Setter Property="VerticalAlignment" Value="Center" />
-            </Style>
-
             <!-- Transparent icon button (title bars, flyout header) -->
             <Style x:Key="SubtleButton" TargetType="Button">
                 <Setter Property="Background" Value="Transparent" />
@@ -66,7 +58,7 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="Button">
-                            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="4" Padding="8">
+                            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="8">
                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Border>
                             <ControlTemplate.Triggers>
@@ -144,77 +136,6 @@
                                 <Trigger Property="IsMouseOver" Value="True">
                                     <Setter TargetName="Knob" Property="Width" Value="14" />
                                     <Setter TargetName="Knob" Property="Height" Value="14" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Setter.Value>
-                </Setter>
-            </Style>
-
-            <!-- Settings rows: an icon, a title with a caption, a control on the right -->
-            <Style x:Key="RowIcon" TargetType="TextBlock" BasedOn="{StaticResource Icon}">
-                <Setter Property="FontSize" Value="20" />
-                <Setter Property="Margin" Value="4,0,18,0" />
-            </Style>
-            <Style x:Key="RowTitle" TargetType="TextBlock" BasedOn="{StaticResource Body}" />
-
-            <!-- The window's pages on the left, like Windows 11 Settings: a rounded highlight and an accent bar -->
-            <Style x:Key="NavItem" TargetType="ListBoxItem">
-                <Setter Property="Cursor" Value="Hand" />
-                <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
-                <Setter Property="Template">
-                    <Setter.Value>
-                        <ControlTemplate TargetType="ListBoxItem">
-                            <Border x:Name="Bd" Background="Transparent" CornerRadius="4" Height="36" Margin="0,2">
-                                <Grid>
-                                    <Border x:Name="Bar" Width="3" Height="16" CornerRadius="1.5" HorizontalAlignment="Left"
-                                            Background="{DynamicResource AccentFillColorDefaultBrush}" Visibility="Collapsed" />
-                                    <ContentPresenter Margin="14,0,12,0" VerticalAlignment="Center" />
-                                </Grid>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                                </Trigger>
-                                <Trigger Property="IsSelected" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                                    <Setter TargetName="Bar" Property="Visibility" Value="Visible" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Setter.Value>
-                </Setter>
-            </Style>
-            <Style x:Key="NavList" TargetType="ListBox">
-                <Setter Property="ItemContainerStyle" Value="{StaticResource NavItem}" />
-                <Setter Property="Template">
-                    <Setter.Value>
-                        <ControlTemplate TargetType="ListBox">
-                            <ItemsPresenter />
-                        </ControlTemplate>
-                    </Setter.Value>
-                </Setter>
-            </Style>
-
-            <!-- The pop-up's two tabs (Headphones, Speakers): a segmented control -->
-            <Style x:Key="Segment" TargetType="RadioButton">
-                <Setter Property="Cursor" Value="Hand" />
-                <Setter Property="FontSize" Value="13" />
-                <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
-                <Setter Property="Template">
-                    <Setter.Value>
-                        <ControlTemplate TargetType="RadioButton">
-                            <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="4" Padding="10,5">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
-                                </Trigger>
-                                <Trigger Property="IsChecked" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
-                                    <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
-                                    <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>

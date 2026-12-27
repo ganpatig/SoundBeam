@@ -9,10 +9,8 @@ import android.media.MediaRecorder
 import dev.soundbeam.Engine
 import dev.soundbeam.audio.CHANNELS
 import dev.soundbeam.audio.SAMPLE_RATE
-import dev.soundbeam.core.Device
-import dev.soundbeam.core.OutputState
+import dev.soundbeam.core.Output
 import dev.soundbeam.core.Protocol
-import dev.soundbeam.core.Speakers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,8 +23,8 @@ sealed class SyncState {
     class Failed(val message: String) : SyncState()
 }
 
-/** A set of outputs that is measured and delayed together (all AirPlay speakers share one clock). */
-data class SyncGroup(val key: String, val name: String, val devices: List<Device>)
+/** Speakers that are measured and delayed together (all AirPlay speakers share one clock), by their id. */
+class SyncGroup(val key: String, val name: String, val speakers: Map<String, Output>)
 
 /**
  * Automatic speaker sync. For each group in turn: silence the other speakers, replace the stream
@@ -36,13 +34,18 @@ data class SyncGroup(val key: String, val name: String, val devices: List<Device
 object AutoSync {
     val state = MutableStateFlow<SyncState>(SyncState.Idle)
 
+    @Volatile private var quietUntil = 0L
+
+    /** Speakers are being turned up and down to be heard one by one: not volumes anyone chose. */
+    val measuring: Boolean get() = silence || android.os.SystemClock.elapsedRealtime() < quietUntil
+
     // ---- capture-thread side ------------------------------------------------------------------
     @Volatile private var silence = false
     @Volatile private var pattern: ShortArray? = null
     @Volatile private var injectStartNs = 0L
     private var pos = 0
 
-    /** Called from [dev.soundbeam.core.StreamSession.onPcm] before audio goes anywhere. */
+    /** Called with every block of sound before it goes anywhere. */
     fun inject(pcm: ShortArray, len: Int): Boolean {
         if (!silence) return false
         val p = pattern
@@ -59,19 +62,14 @@ object AutoSync {
 
     /** Speakers that can be synced right now, grouped as they must be measured. */
     fun groups(): List<SyncGroup> {
-        val session = Engine.session ?: return emptyList()
-        val states = Engine.outputStates.value
-        val active = session.activeDevices().filter {
-            it.protocol != Protocol.LIVE && states[it.id] is OutputState.Playing
-        }
-        val (airplay, others) = active.partition { it.protocol == Protocol.AIRPLAY || it.protocol == Protocol.AIRPLAY2 }
-        val names = Speakers.group(Engine.devices.value, Engine.via.value).associate { g -> g.chosen.host to g.name }
+        val (airplay, others) = Engine.speakers.playingOutputs().filter { it.third.device.protocol != Protocol.LIVE }
+            .partition { it.third.device.protocol == Protocol.AIRPLAY || it.third.device.protocol == Protocol.AIRPLAY2 }
         val out = ArrayList<SyncGroup>()
         if (airplay.isNotEmpty()) {
-            val label = if (airplay.size == 1) names[airplay[0].host] ?: airplay[0].name else "AirPlay speakers (${airplay.size})"
-            out += SyncGroup("airplay", label, airplay)
+            val label = if (airplay.size == 1) airplay[0].second else "AirPlay speakers (${airplay.size})"
+            out += SyncGroup("airplay", label, airplay.associate { it.first to it.third })
         }
-        others.forEach { d -> out += SyncGroup(d.id, names[d.host] ?: d.name, listOf(d)) }
+        others.forEach { (id, name, o) -> out += SyncGroup(id, name, mapOf(id to o)) }
         return out
     }
 
@@ -79,13 +77,12 @@ object AutoSync {
 
     suspend fun run(ctx: Context) {
         if (state.value is SyncState.Running) return
-        val session = Engine.session
         val groups = groups()
-        if (session == null || groups.size < 2) {
+        if (groups.size < 2) {
             state.value = SyncState.Failed("Play on at least two different kinds of speakers first.")
             return
         }
-        val allIds = session.activeDevices().map { it.id }
+        val all = groups.flatMap { it.speakers.entries }
         val measured = LinkedHashMap<String, Double>()
         val warnings = ArrayList<String>()
         try {
@@ -93,11 +90,7 @@ object AutoSync {
             for ((index, g) in groups.withIndex()) {
                 state.value = SyncState.Running("Listening to ${g.name}…", index.toFloat() / groups.size)
                 // Only this group may make sound
-                val ids = g.devices.map { it.id }.toSet()
-                allIds.forEach { id ->
-                    val vol = if (id in ids) maxOf(Engine.volumeFor(id), 35) else 0
-                    session.output(id)?.setVolume(vol)
-                }
+                all.forEach { (id, o) -> o.applyVolumeNow(if (id in g.speakers) maxOf(Engine.speakers.volumeFor(id), 35) else 0) }
                 delay(1500) // volume commands and silence reach the speakers
                 val ms = measureOnce()
                 if (ms == null) {
@@ -109,15 +102,15 @@ object AutoSync {
                 delay(300)
             }
         } catch (e: SecurityException) {
-            finish(session, allIds)
+            finish(all)
             state.value = SyncState.Failed("SoundBeam needs microphone access to listen to your speakers.")
             return
         } catch (e: Exception) {
-            finish(session, allIds)
+            finish(all)
             state.value = SyncState.Failed("Sync stopped: ${e.message}")
             return
         }
-        finish(session, allIds)
+        finish(all)
 
         if (measured.size < 2) {
             state.value = SyncState.Failed(
@@ -126,21 +119,22 @@ object AutoSync {
             return
         }
         // Current delays per group (AirPlay group shares one value)
-        val current = groups.filter { it.key in measured }.associate { g -> g.key to Engine.delayFor(g.devices.first().id) }
+        val current = groups.filter { it.key in measured }.associate { g -> g.key to g.speakers.values.first().delayMs }
         val plan = SyncPlanner.plan(measured, current)
         val lines = ArrayList<String>()
         for (g in groups) {
             val d = plan[g.key] ?: continue
-            g.devices.forEach { Engine.setDelay(it.id, d) }
+            g.speakers.keys.forEach { Engine.speakers.setDelay(it, d) }
             lines += if (d == 0) "${g.name}: no delay (slowest)" else "${g.name}: held back %.2f s".format(d / 1000.0)
         }
         state.value = SyncState.Done(lines, warnings)
     }
 
-    private fun finish(session: dev.soundbeam.core.StreamSession, ids: List<String>) {
+    private fun finish(all: List<Map.Entry<String, Output>>) {
         pattern = null
+        quietUntil = android.os.SystemClock.elapsedRealtime() + 3_000 // until the speakers say their own volume again
         silence = false
-        ids.forEach { id -> session.output(id)?.setVolume(Engine.volumeFor(id)) }
+        all.forEach { (id, o) -> o.applyVolumeNow(Engine.speakers.volumeFor(id)) }
     }
 
     fun reset() {

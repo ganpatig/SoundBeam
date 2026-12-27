@@ -12,17 +12,16 @@ namespace SoundBeam.Speakers.AirPlay;
 /// One AirPlay receiver. AirPlay 2 receivers are paired (transient, or PIN for Apple TV), the control
 /// channel is encrypted and audio packets are ChaCha20-Poly1305 sealed. AirPlay 1 (RAOP) receivers get
 /// the classic ANNOUNCE / SETUP / RECORD flow with unencrypted ALAC. An AirPlay 2 speaker that stalls
-/// during setup (Sonos does) is retried over AirPlay 1.
+/// during setup is retried over AirPlay 1, and Sonos speakers go straight to AirPlay 1, the way the phone
+/// has played on a Sonos Move 2 (see <see cref="PrefersAirPlay1"/>).
 /// </summary>
 public sealed class AirPlayOutput : NetOutput
 {
     private const string Plist = "application/x-apple-binary-plist";
     private const long FlagPin = 1L << 3, FlagPassword = 1L << 7, FlagOneTimePairing = 1L << 9;
 
-    /// <summary>Receivers that needed the AirPlay 1 fallback this run: go straight there next time.</summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> NeedsV1 = new();
-
-    private readonly long _sessionId = Random.Shared.Next() & 0x7FFFFFFF;
+    /// <summary>Also the number its remote control has to name, so it mustn't be one that can be guessed.</summary>
+    private readonly long _sessionId = System.Security.Cryptography.RandomNumberGenerator.GetInt32(1, int.MaxValue);
     private bool _v2;
     private bool _fallback;
     private string _step = "connect";
@@ -35,6 +34,11 @@ public sealed class AirPlayOutput : NetOutput
     private volatile bool _active;
     private byte[]? _silent;
     private TcpClient? _events;
+    private UpnpRenderer? _twin;
+    /// <summary>The speaker's UPnP volume and AirPlay's are the same number: known for Sonos, else found out by trying.</summary>
+    private volatile bool _sameScale;
+    private int _scaleTries;
+    private volatile bool _canSetVolume;
 
     public AirPlayOutput(NetDevice device) : base(device) => _v2 = device.Protocol == NetProtocol.AirPlay2;
 
@@ -45,12 +49,18 @@ public sealed class AirPlayOutput : NetOutput
     /// <summary>Whether this receiver ended up on AirPlay 2 (false after a fallback to AirPlay 1).</summary>
     public bool IsAirPlay2 => _v2;
 
+    /// <summary>What the speaker's remote control requests have to carry (the Active-Remote header).</summary>
+    internal string RemoteId => _sessionId.ToString(CultureInfo.InvariantCulture);
+
     protected override void Start()
     {
         RemoteAddress = Dns.GetHostAddresses(Device.Host).First(a => a.AddressFamily == AddressFamily.InterNetwork);
         int? raopPort = int.TryParse(Device.TxtValue("raopport"), out int rp) ? rp : null;
+        _twin = Session.Options.Twin(Device);
+        _sameScale = _twin?.IsSonos == true;
+        Session.StartRemoteControl(Device.Host); // announced before the speaker looks for it
 
-        if (_v2 && raopPort != null && NeedsV1.ContainsKey(Device.Id))
+        if (_v2 && raopPort != null && (Session.Options.NeedsAirPlay1(Device) || PrefersAirPlay1(Device)))
         {
             _v2 = false;
             _fallback = true;
@@ -68,7 +78,7 @@ public sealed class AirPlayOutput : NetOutput
             }
             catch (Exception e) when (!Stopping && raopPort != null && !(e is PairingException { NeedsPin: true }))
             {
-                // Some AirPlay 2 speakers (notably Sonos) stall on parts of the AirPlay 2 setup.
+                // Some AirPlay 2 speakers stall on parts of the AirPlay 2 setup.
                 // Retry the same speaker with classic AirPlay 1, which they also accept.
                 Session.Log($"{Device.Name}: AirPlay 2 failed ({e.Message}); trying AirPlay 1");
                 string first = e.Message;
@@ -78,7 +88,7 @@ public sealed class AirPlayOutput : NetOutput
                 try
                 {
                     RunStep(() => { Connect(raopPort.Value); StartV1(); });
-                    NeedsV1[Device.Id] = true;
+                    Session.Options.NoteAirPlay1(Device);
                 }
                 catch (Exception e2)
                 {
@@ -87,11 +97,11 @@ public sealed class AirPlayOutput : NetOutput
             }
         }
         if (Stopping) return;
-        try { SendVolume(Volume); } catch { }
+        SettleVolume();
         Session.AirPlay.Activate(this);
         _active = true;
         Session.Log($"{Device.Name}: playing over AirPlay {(_v2 ? "2" : "1")}");
-        if (_v2) StartFeedbackLoop();
+        StartKeepAlive();
     }
 
     /// <summary>Runs <paramref name="block"/>, labelling any failure with the protocol step it happened in.</summary>
@@ -139,7 +149,7 @@ public sealed class AirPlayOutput : NetOutput
         c.CommonHeaders["User-Agent"] = "AirPlay/381.13";
         c.CommonHeaders["Client-Instance"] = clientId;
         c.CommonHeaders["DACP-ID"] = clientId;
-        c.CommonHeaders["Active-Remote"] = (_sessionId & 0xFFFFFFFFL).ToString();
+        c.CommonHeaders["Active-Remote"] = RemoteId;
         return c;
     }
 
@@ -224,6 +234,7 @@ public sealed class AirPlayOutput : NetOutput
         var s0 = (resp?.GetValueOrDefault("streams") as List<object?>)?.FirstOrDefault() as Dictionary<string, object?>;
         int dataPort = (int)(s0?.GetValueOrDefault("dataPort") as long? ?? 0);
         _remoteControlPort = (int)(s0?.GetValueOrDefault("controlPort") as long? ?? 0);
+        Session.Log($"{Device.Name}: stream SETUP reply [{string.Join(", ", s0?.Select(kv => $"{kv.Key}={kv.Value}") ?? [])}]");
         if (dataPort == 0) throw new IOException("Receiver did not return a data port");
         OpenData(dataPort);
 
@@ -237,6 +248,7 @@ public sealed class AirPlayOutput : NetOutput
             ["RTP-Info"] = $"seq={seq};rtptime={rtp}",
         });
         if (!record.Ok) throw new IOException($"rejected (RTSP {record.Status})");
+        LogLatency(record);
     }
 
     /// <summary>
@@ -299,8 +311,13 @@ public sealed class AirPlayOutput : NetOutput
         }
     }
 
-    private void StartFeedbackLoop()
+    /// <summary>
+    /// Every 2 s, as iOS does (and the phone): AirPlay 2 gets POST /feedback, AirPlay 1 an OPTIONS request.
+    /// Keeps the receiver's session alive and notices quickly when the speaker stops answering.
+    /// </summary>
+    private void StartKeepAlive()
     {
+        bool v2 = _v2;
         new Thread(() =>
         {
             while (!Stopping)
@@ -309,15 +326,18 @@ public sealed class AirPlayOutput : NetOutput
                 if (Stopping) break;
                 try
                 {
-                    _rtsp?.Request("POST", "/feedback");
+                    if (v2) _rtsp?.Request("POST", "/feedback");
+                    else _rtsp?.Request("OPTIONS", "*");
                 }
-                catch
+                catch (Exception e)
                 {
-                    if (!Stopping) SetState(OutputState.Failed, "connection lost");
+                    if (Stopping) break;
+                    Session.Log($"{Device.Name}: AirPlay keep-alive: {e.Message}{(e.InnerException is { } i ? $" ({i.Message})" : "")}");
+                    SetState(OutputState.Failed, "connection lost");
                     break;
                 }
             }
-        }) { IsBackground = true, Name = "AirPlay feedback" }.Start();
+        }) { IsBackground = true, Name = "AirPlay keep-alive" }.Start();
     }
 
     // ------------------------------------------------------------------------------ AirPlay 1
@@ -368,6 +388,13 @@ public sealed class AirPlayOutput : NetOutput
             ["RTP-Info"] = $"seq={seq};rtptime={rtp}",
         });
         if (!record.Ok) throw new IOException($"rejected (RTSP {record.Status})");
+        LogLatency(record);
+    }
+
+    /// <summary>The speaker's own output latency (frames), as its RECORD reply states it: helps choose the AirPlay buffer.</summary>
+    private void LogLatency(RtspResponse record)
+    {
+        if (record.Header("Audio-Latency") is { } frames) Session.Log($"{Device.Name}: speaker's own latency {frames} frames");
     }
 
     /// <summary>Features bit 26 ("Authentication_8") or a Sonos speaker means auth-setup is expected.</summary>
@@ -375,10 +402,20 @@ public sealed class AirPlayOutput : NetOutput
     {
         string? f = (Device.TxtValue("features") ?? Device.TxtValue("ft"))?.Split(',')[0].Trim();
         long features = f != null && long.TryParse(f.Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber, null, out long v) ? v : 0;
-        bool sonos = Device.TxtValue("manufacturer")?.Contains("Sonos", StringComparison.OrdinalIgnoreCase) == true
-            || Device.Model?.Contains("Sonos", StringComparison.OrdinalIgnoreCase) == true;
-        return (features & (1L << 26)) != 0 || sonos;
+        return (features & (1L << 26)) != 0 || IsSonos(Device);
     }
+
+    private static bool IsSonos(NetDevice d) =>
+        d.TxtValue("manufacturer")?.Contains("Sonos", StringComparison.OrdinalIgnoreCase) == true
+        || d.Model?.Contains("Sonos", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>
+    /// An AirPlay 2 speaker that plays over AirPlay 1 from the start: Sonos, when it also offers AirPlay 1. The phone
+    /// has only ever played on a Sonos (a Move 2) over AirPlay 1, its AirPlay 2 setup stalls there; SoundBeam's AirPlay 2
+    /// audio hasn't been heard on a Sonos yet.
+    /// </summary>
+    internal static bool PrefersAirPlay1(NetDevice d) =>
+        d.Protocol == NetProtocol.AirPlay2 && int.TryParse(d.TxtValue("raopport"), out _) && IsSonos(d);
 
     private void OpenData(int port)
     {
@@ -489,12 +526,44 @@ public sealed class AirPlayOutput : NetOutput
         return [.. "mlit"u8, (byte)(body.Length >> 24), (byte)(body.Length >> 16), (byte)(body.Length >> 8), (byte)body.Length, .. body];
     }
 
-    protected override void ApplyVolume(int percent)
+    // AirPlay itself can't be asked for the volume. Its buttons come back through the remote control, but a Sonos and many
+    // TVs and AV receivers also answer UPnP, which knows about every change. That only helps when its volume is on the same
+    // scale as AirPlay's: else each reading would move the volume a little, on and on.
+    protected override double VolumePollSeconds => _twin != null ? 2 : 0;
+    protected override int? ReadVolume() => _sameScale && _twin is { } t ? Upnp.GetVolume(t) : null;
+
+    /// <summary>
+    /// Playing starts at the speaker's own volume if it can be read, else at the one used last. AirPlay wants to be told
+    /// one before the sound starts (many speakers fall back to a volume of their own otherwise).
+    /// </summary>
+    private void SettleVolume()
     {
-        if (_active) SendVolume(percent);
+        _canSetVolume = true;
+        TakeOverVolume();
+        VolumeSent(Volume);
+        try { Tell(Volume); } catch { }
     }
 
-    private void SendVolume(int percent)
+    protected override void ApplyVolume(int percent)
+    {
+        if (!_canSetVolume) return;
+        Tell(percent);
+        if (_twin is { } t && !_sameScale && percent is >= 5 and <= 95 && Interlocked.Increment(ref _scaleTries) <= 3) _ = CheckScale(t, percent);
+    }
+
+    /// <summary>Reads back over UPnP what AirPlay just set: the same number means UPnP's volume can be followed.</summary>
+    private async Task CheckScale(UpnpRenderer t, int sent)
+    {
+        await Task.Delay(1500);
+        if (Stopping || Volume != sent) return;
+        int? back;
+        try { back = await Task.Run(() => Upnp.GetVolume(t)); } catch { return; }
+        if (back is not { } b || Stopping || Volume != sent) return;
+        _sameScale = Math.Abs(b - sent) <= 2;
+        Session.Log($"{Device.Name}: AirPlay set the volume to {sent} and the speaker's own says {b}" + (_sameScale ? "" : ": a different scale, so it isn't followed"));
+    }
+
+    private void Tell(int percent)
     {
         double db = percent <= 0 ? -144.0 : -30.0 + 30.0 * percent / 100.0;
         _rtsp?.Request("SET_PARAMETER", _sessionUrl,
@@ -503,13 +572,16 @@ public sealed class AirPlayOutput : NetOutput
 
     protected override void Stop()
     {
+        // While it's still connecting, or after a drop-out, closing the connection says enough
+        bool playing = _active && State != OutputState.Failed;
         _active = false;
         Session?.AirPlayIfStarted?.Deactivate(this);
         RtspConnection? rtsp = _rtsp;
         if (rtsp != null)
         {
-            try
+            if (playing) try
             {
+                rtsp.AnswerWithin(1500);
                 if (_v2) rtsp.Request("TEARDOWN", _sessionUrl, Bplist.Encode(new Dictionary<string, object?>()), Plist);
                 else rtsp.Request("TEARDOWN", _sessionUrl);
             }

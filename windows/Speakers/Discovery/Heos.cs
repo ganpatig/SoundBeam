@@ -51,7 +51,7 @@ public sealed class HeosClient : IDisposable
             string name = cmd.Split('?')[0];
             while (true)
             {
-                string line = _reader!.ReadLine() ?? throw new IOException("HEOS connection closed");
+                string line = ReadLine();
                 JsonObject? json;
                 try { json = JsonNode.Parse(line) as JsonObject; } catch { continue; }
                 if (json?["heos"] is not JsonObject heos) continue;
@@ -63,6 +63,20 @@ public sealed class HeosClient : IDisposable
                 return json;
             }
         }
+    }
+
+    /// <summary>One answer, or an error for anything much longer.</summary>
+    private string ReadLine()
+    {
+        var b = new StringBuilder();
+        while (b.Length < 256 * 1024)
+        {
+            int c = _reader!.Read();
+            if (c < 0) throw new IOException("HEOS connection closed");
+            if (c == '\n') return b.ToString();
+            b.Append((char)c);
+        }
+        throw new IOException("the answer is too long for a speaker's");
     }
 
     public List<HeosPlayer> Players()
@@ -82,7 +96,26 @@ public sealed class HeosClient : IDisposable
 
     public void PlayStream(long pid, string url) => Command($"browse/play_stream?pid={pid}&url={url}");
 
-    public void SetVolume(long pid, int level) => Command($"player/set_volume?pid={pid}&level={Math.Clamp(level, 0, 100)}");
+    public void SetVolume(long pid, int level)
+    {
+        Command($"player/set_volume?pid={pid}&level={Math.Clamp(level, 0, 100)}");
+        // Turning a muted player up does nothing until its mute is off
+        if (level > 0) try { Command($"player/set_mute?pid={pid}&state=off"); } catch (IOException) { }
+    }
+
+    /// <summary>The player's own volume (0 while muted).</summary>
+    public int? GetVolume(long pid)
+    {
+        if (!int.TryParse(Arg(Command($"player/get_volume?pid={pid}"), "level"), out int level)) return null;
+        bool muted = false;
+        try { muted = Arg(Command($"player/get_mute?pid={pid}"), "state") == "on"; } catch (IOException) { }
+        return muted ? 0 : Math.Clamp(level, 0, 100);
+    }
+
+    /// <summary>A value from a reply's message, written like a query string: "pid=5&amp;level=30".</summary>
+    internal static string? Arg(JsonObject reply, string name) =>
+        (reply["heos"] as JsonObject)?["message"]?.GetValue<string>().Split('&').Select(p => p.Split('=', 2))
+            .FirstOrDefault(p => p.Length == 2 && p[0] == name)?[1];
 
     public void Stop(long pid) => Command($"player/set_play_state?pid={pid}&state=stop");
 

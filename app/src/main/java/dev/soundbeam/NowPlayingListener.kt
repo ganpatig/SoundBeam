@@ -33,8 +33,9 @@ class NowPlayingListener : NotificationListenerService() {
     private val callback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) = publish()
         override fun onPlaybackStateChanged(state: PlaybackState?) {
+            if (state?.state == PlaybackState.STATE_PLAYING) Engine.keys.claimSoon()
             // switch to another session if this one stopped and a different one is playing
-            if (state?.state != PlaybackState.STATE_PLAYING) {
+            else {
                 msm?.let { m -> runCatching { pick(m.getActiveSessions(component())) } }
             }
             publish()
@@ -76,6 +77,7 @@ class NowPlayingListener : NotificationListenerService() {
         Engine.mediaController = playing
         playing?.registerCallback(callback, handler)
         publish()
+        Engine.keys.claimSoon() // it may have moved in front for the volume keys
     }
 
     private fun publish() {

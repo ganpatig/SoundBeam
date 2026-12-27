@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
 using SoundBeam.Speakers.Discovery;
@@ -11,12 +12,13 @@ namespace SoundBeam.Speakers.Live;
 /// "SoundBeam Live": a deliberately minimal low-latency protocol, shared with the SoundBeam Android
 /// app and the SoundBeam Receiver for Fire TV.
 ///
-/// Raw 16-bit PCM in small UDP packets (256 frames, about 5.8 ms at 44.1 kHz), no codec, no TCP,
-/// no retransmission. The receiver keeps a small adaptive jitter buffer (about 40 ms).
+/// Raw 16-bit PCM in small UDP packets (up to 256 frames, about 5 ms), no codec, no TCP, no retransmission.
+/// The receiver keeps only what the network needs in reserve.
 ///
 /// Packet: "SBL1" | type:u8 | channels:u8 | frames:u16 | seq:u32 | sampleRate:u32 | payload (big-endian header)
 ///   type 0 = audio (payload = interleaved s16le), 1 = info (UTF-8 sender name), 2 = stop,
-///   3 = metadata (UTF-8 JSON: title, artist, album, artworkUrl, isPlaying)
+///   3 = metadata (UTF-8 JSON: title, artist, album, artworkUrl, isPlaying), 4 = due (ms as UTF-8 digits: how long after
+///   the sound being sent now its picture shows; since 1.0.1). Unknown types are ignored.
 /// Discovery: the sender broadcasts "SBL1?" to UDP <see cref="DiscoveryPort"/>; receivers answer with JSON
 ///   {"name": "...", "port": 12890, "kind": "phone" | "receiver"}.
 /// </summary>
@@ -30,6 +32,7 @@ public static class LiveProtocol
     public const int TypeInfo = 1;
     public const int TypeStop = 2;
     public const int TypeMeta = 3;
+    public const int TypeDue = 4;
 
     private static readonly byte[] Magic = "SBL1"u8.ToArray();
     public static readonly byte[] Probe = "SBL1?"u8.ToArray();
@@ -77,12 +80,14 @@ public static class LiveProtocol
             case TypeAudio:
             {
                 int n = Math.Min(frames * channels, (data.Length - Header) / 2);
+                if (rate is < 8_000 or > 192_000 || n == 0) return null; // nothing could play it
                 var pcm = new short[n];
                 for (int i = 0; i < n; i++) pcm[i] = BinaryPrimitives.ReadInt16LittleEndian(data[(Header + i * 2)..]);
                 return new Packet(type, seq, rate, channels, pcm, null);
             }
             case TypeInfo:
             case TypeMeta:
+            case TypeDue:
                 return new Packet(type, seq, rate, channels, [], Encoding.UTF8.GetString(data[Header..]));
             default:
                 return new Packet(type, seq, rate, channels, [], null);
@@ -91,7 +96,7 @@ public static class LiveProtocol
 
     public sealed record Found(string Name, string Host, int Port, string Kind);
 
-    /// <summary>Finds phones in "Listen to a friend" mode and SoundBeam Receivers on the same network.</summary>
+    /// <summary>Finds phones that listen (Watch together) and SoundBeam Receivers on the same network.</summary>
     public static List<Found> Discover(TimeSpan timeout, CancellationToken cancel = default)
     {
         var found = new Dictionary<string, Found>();
@@ -132,16 +137,14 @@ public static class LiveProtocol
     }
 }
 
-/// <summary>Sends live PCM to one listener. Accepts any number of frames; emits a packet every 256 frames.</summary>
+/// <summary>Sends live PCM to one listener, in packets of at most 256 frames.</summary>
 public sealed class LiveSender : IDisposable
 {
     private readonly Socket _socket = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
     private readonly IPEndPoint _target;
     private readonly string _senderName;
-    private readonly int _sampleRate;
     private readonly int _channels;
-    private readonly short[] _pending;
-    private int _pendingFrames;
+    private int _sampleRate;
     private long _seq;
 
     public LiveSender(string host, int port, string senderName, int sampleRate, int channels)
@@ -150,32 +153,37 @@ public sealed class LiveSender : IDisposable
         _senderName = senderName;
         _sampleRate = sampleRate;
         _channels = channels;
-        _pending = new short[LiveProtocol.FramesPerPacket * channels];
+    }
+
+    private IDisposable? _priority;
+
+    /// <summary>Its packets go ahead of downloads. May take a moment the first time (Windows starts a service for it).</summary>
+    public void GoFirst()
+    {
+        try { _priority ??= WifiPriority.Of(_socket, _target); } catch (ObjectDisposedException) { }
     }
 
     public float Gain { get; set; } = 1f;
 
-    public void Send(ReadOnlySpan<short> pcm)
+    /// <summary>All of it goes out now, in as few packets as it takes and about equally long ones: nothing waits for the next block.</summary>
+    public void Send(ReadOnlySpan<short> pcm, int sampleRate = 0)
     {
-        int off = 0;
-        while (off < pcm.Length)
+        if (sampleRate > 0) _sampleRate = sampleRate;
+        int frames = pcm.Length / _channels, parts = (frames + LiveProtocol.FramesPerPacket - 1) / LiveProtocol.FramesPerPacket;
+        for (int i = 0, from = 0; i < parts; i++)
         {
-            int n = Math.Min(pcm.Length - off, (LiveProtocol.FramesPerPacket - _pendingFrames) * _channels);
-            pcm.Slice(off, n).CopyTo(_pending.AsSpan(_pendingFrames * _channels));
-            _pendingFrames += n / _channels;
-            off += n;
-            if (_pendingFrames == LiveProtocol.FramesPerPacket)
-            {
-                byte[] p = LiveProtocol.Encode(LiveProtocol.TypeAudio, _seq++, _sampleRate, _channels, _pending, LiveProtocol.FramesPerPacket, Gain);
-                SendRaw(p);
-                _pendingFrames = 0;
-            }
+            int to = (int)((long)frames * (i + 1) / parts);
+            SendRaw(LiveProtocol.Encode(LiveProtocol.TypeAudio, _seq++, _sampleRate, _channels, pcm[(from * _channels)..(to * _channels)], to - from, Gain));
+            from = to;
         }
     }
 
     public void SendInfo() => SendRaw(LiveProtocol.Encode(LiveProtocol.TypeInfo, _seq, _sampleRate, _channels, default, 0, text: _senderName));
 
     public void SendMeta(string json) => SendRaw(LiveProtocol.Encode(LiveProtocol.TypeMeta, _seq, _sampleRate, _channels, default, 0, text: json));
+
+    /// <summary>The picture of the sound being sent now shows in <paramref name="ms"/>.</summary>
+    public void SendDue(int ms) => SendRaw(LiveProtocol.Encode(LiveProtocol.TypeDue, _seq, _sampleRate, _channels, default, 0, text: ms.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
     public void SendStop()
     {
@@ -188,5 +196,46 @@ public sealed class LiveSender : IDisposable
         try { _socket.SendTo(p, _target); } catch { }
     }
 
-    public void Dispose() => _socket.Dispose();
+    public void Dispose()
+    {
+        _priority?.Dispose();
+        _socket.Dispose();
+    }
+}
+
+/// <summary>Has the Wi-Fi send a socket's packets ahead of downloads, the way it treats a film (Windows' qWAVE; needs no rights).</summary>
+internal sealed class WifiPriority : IDisposable
+{
+    IntPtr _qos;
+
+    public static IDisposable? Of(Socket s, IPEndPoint to)
+    {
+        var p = new WifiPriority();
+        try
+        {
+            var version = new Version { Major = 1 };
+            if (!QOSCreateHandle(ref version, out p._qos)) return null;
+            byte[] address = new byte[16]; // sockaddr_in
+            address[0] = 2;
+            BinaryPrimitives.WriteUInt16BigEndian(address.AsSpan(2), (ushort)to.Port);
+            to.Address.TryWriteBytes(address.AsSpan(4), out _);
+            uint flow = 0;
+            if (QOSAddSocketToFlow(p._qos, s.Handle, address, 3 /*audio and video*/, 2 /*no test traffic*/, ref flow)) return p;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { } // some editions of Windows come without
+        p.Dispose();
+        return null;
+    }
+
+    public void Dispose()
+    {
+        IntPtr h = Interlocked.Exchange(ref _qos, IntPtr.Zero);
+        if (h != IntPtr.Zero) QOSCloseHandle(h);
+    }
+
+    struct Version { public ushort Major, Minor; }
+
+    [DllImport("qwave.dll", SetLastError = true)] static extern bool QOSCreateHandle(ref Version version, out IntPtr handle);
+    [DllImport("qwave.dll", SetLastError = true)] static extern bool QOSAddSocketToFlow(IntPtr handle, IntPtr socket, byte[] to, int traffic, uint flags, ref uint flow);
+    [DllImport("qwave.dll", SetLastError = true)] static extern bool QOSCloseHandle(IntPtr handle);
 }

@@ -14,6 +14,7 @@ public static class Media
     public static volatile bool Playing;
     static bool started;
     static DateTime stoppedAt = DateTime.MinValue;
+    public static event Action? PlayingChanged;
     /// <summary>An app just started playing: lets the switch start at once instead of after ~1.5 s of sound.</summary>
     public static event Action? PlaybackStarted;
 
@@ -65,10 +66,30 @@ public static class Media
             // Something already playing when SoundBeam starts isn't a new play: don't grab the headphones for it.
             if (!started) { started = true; return; }
         }
-        if (now != was) Log.Write(now ? "media: an app started playing" : "media: nothing playing");
+        if (now != was) PlayingChanged?.Invoke();
         if (!now && was) stoppedAt = DateTime.UtcNow;
         // Playing again within a moment is the next track or video, not a new press of play.
         if (now && !was && DateTime.UtcNow - stoppedAt > TimeSpan.FromSeconds(1.5)) PlaybackStarted?.Invoke();
+    }
+
+    /// <summary>Play, pause and skip from an AirPlay speaker's buttons, for the app Windows' media keys would control.</summary>
+    internal static async Task Command(Speakers.AirPlay.RemoteAction action)
+    {
+        try
+        {
+            var s = (await GlobalSystemMediaTransportControlsSessionManager.RequestAsync()).GetCurrentSession();
+            if (s == null) return;
+            switch (action)
+            {
+                case Speakers.AirPlay.RemoteAction.PlayPause: await s.TryTogglePlayPauseAsync(); break;
+                case Speakers.AirPlay.RemoteAction.Play: await s.TryPlayAsync(); break;
+                case Speakers.AirPlay.RemoteAction.Pause: await s.TryPauseAsync(); break;
+                case Speakers.AirPlay.RemoteAction.Stop: await s.TryStopAsync(); break;
+                case Speakers.AirPlay.RemoteAction.Next: await s.TrySkipNextAsync(); break;
+                case Speakers.AirPlay.RemoteAction.Previous: await s.TrySkipPreviousAsync(); break;
+            }
+        }
+        catch (Exception e) { Log.Write("media: " + e.Message); }
     }
 
     public static async Task PauseAll()

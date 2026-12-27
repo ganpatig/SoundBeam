@@ -7,7 +7,9 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import dev.soundbeam.receiver.ReceiverState
+import dev.soundbeam.receiver.ownCover
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -29,6 +31,8 @@ class LiveServer(private val name: String) {
     @Volatile private var channels = 2
     @Volatile private var sender: InetAddress? = null
     @Volatile private var lastPacketAt = 0L
+    /** Notified when someone starts to send: until then the player sleeps. */
+    private val someone = Object()
 
     fun start() {
         running = true
@@ -51,6 +55,7 @@ class LiveServer(private val name: String) {
 
     fun stop() {
         running = false
+        synchronized(someone) { someone.notifyAll() }
         audio?.close()
         discovery?.close()
     }
@@ -62,7 +67,7 @@ class LiveServer(private val name: String) {
             try {
                 val p = DatagramPacket(buf, buf.size)
                 s.receive(p)
-                if (!buf.copyOf(p.length).contentEquals(LiveProtocol.PROBE)) continue
+                if (!buf.copyOf(p.length).contentEquals(LiveProtocol.PROBE) || !LiveProtocol.isNearby(p.address)) continue
                 val reply = JSONObject().put("name", name).put("port", LiveProtocol.AUDIO_PORT)
                     .put("kind", "receiver").toString().toByteArray()
                 s.send(DatagramPacket(reply, reply.size, p.address, p.port))
@@ -84,16 +89,17 @@ class LiveServer(private val name: String) {
                 val now = SystemClock.elapsedRealtime()
                 if (sender != null && sender != p.address && now - lastPacketAt < 2000) continue
                 if (sender != p.address) {
-                    sender = p.address
+                    if (!LiveProtocol.isNearby(p.address)) continue
                     buffer?.clear()
+                    synchronized(someone) { sender = p.address; someone.notifyAll() }
                 }
                 lastPacketAt = now
                 when (pkt.type) {
-                    LiveProtocol.TYPE_INFO -> ReceiverState.update { it.copy(sender = pkt.text, playing = true, error = null) }
+                    LiveProtocol.TYPE_INFO -> ReceiverState.update { it.copy(sender = pkt.text?.take(60), playing = true, error = null) }
                     LiveProtocol.TYPE_META -> runCatching { JSONObject(pkt.text ?: "{}") }.getOrNull()?.let { j ->
-                        fun s(k: String) = j.optString(k).takeIf { it.isNotEmpty() }
+                        fun s(k: String) = j.optString(k).take(1000).takeIf { it.isNotEmpty() }
                         ReceiverState.update {
-                            it.copy(title = s("title"), artist = s("artist"), album = s("album"), artworkUrl = s("artworkUrl"))
+                            it.copy(title = s("title"), artist = s("artist"), album = s("album"), artworkUrl = ownCover(s("artworkUrl"), p.address))
                         }
                     }
                     LiveProtocol.TYPE_STOP -> {
@@ -130,13 +136,24 @@ class LiveServer(private val name: String) {
         var trackChannels = 0
         try {
             while (running) {
+                if (sender == null) {
+                    track?.release()
+                    track = null
+                    synchronized(someone) { while (running && sender == null) someone.wait(2_000) }
+                    continue
+                }
                 val jb = buffer
-                if (jb == null || rate == 0) { Thread.sleep(5); continue }
+                if (jb == null) { Thread.sleep(5); continue }
                 if (track == null || trackRate != rate || trackChannels != channels) {
                     track?.release()
-                    track = makeTrack(rate, channels).also { it.play() }
+                    track = null
                     trackRate = rate
                     trackChannels = channels
+                    track = try { makeTrack(trackRate, trackChannels).also { it.play() } } catch (e: RuntimeException) {
+                        Log.w("SoundBeam", "live: no sound output: $e")
+                        Thread.sleep(500)
+                        continue
+                    }
                 }
                 val chunk = jb.pull()
                 if (chunk == null) Thread.sleep(2) else track.write(chunk, 0, chunk.size)

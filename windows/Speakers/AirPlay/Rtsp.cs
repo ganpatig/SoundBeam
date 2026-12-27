@@ -29,6 +29,9 @@ public sealed class RtspConnection : IDisposable
     private long _writeCounter, _readCounter;
     private byte[] _plainBuf = [];
     private int _plainPos;
+    /// <summary>Speakers' answers are a few KB; more would only use up memory.</summary>
+    private const int MaxBody = 1 << 20;
+    private const int MaxLine = 1 << 14;
     private readonly byte[] _readBuf = new byte[16384];
     private int _readLen, _readPos;
 
@@ -66,6 +69,9 @@ public sealed class RtspConnection : IDisposable
         _tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
         _stream = _tcp.GetStream();
     }
+
+    /// <summary>How long the speaker may take over the next answers.</summary>
+    public void AnswerWithin(int ms) => _tcp.ReceiveTimeout = _tcp.SendTimeout = ms;
 
     public void EnableEncryption(byte[] sharedSecret)
     {
@@ -177,6 +183,7 @@ public sealed class RtspConnection : IDisposable
             if (c < 0) return sb.Length == 0 ? null : sb.ToString();
             if (c == '\n') return sb.ToString().TrimEnd('\r');
             sb.Append((char)c);
+            if (sb.Length > MaxLine) throw new IOException($"An answer from {Host} that's not an AirPlay speaker's");
         }
     }
 
@@ -192,9 +199,11 @@ public sealed class RtspConnection : IDisposable
             string? line = ReadLine();
             if (string.IsNullOrEmpty(line)) break;
             int idx = line.IndexOf(':');
+            if (headers.Count > 100) throw new IOException($"An answer from {Host} that's not an AirPlay speaker's");
             if (idx > 0) headers[line[..idx].Trim().ToLowerInvariant()] = line[(idx + 1)..].Trim();
         }
         int len = headers.TryGetValue("content-length", out string? cl) && int.TryParse(cl, out int l) ? l : 0;
+        if (len is < 0 or > MaxBody) throw new IOException($"An answer of {len} bytes from {Host} is not an AirPlay speaker's");
         var body = new byte[len];
         for (int i = 0; i < len; i++)
         {

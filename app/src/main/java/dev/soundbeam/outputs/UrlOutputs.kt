@@ -1,89 +1,89 @@
 package dev.soundbeam.outputs
 
-import dev.soundbeam.Engine
+import android.os.SystemClock
+import android.util.Log
 import dev.soundbeam.core.Device
 import dev.soundbeam.core.Output
 import dev.soundbeam.core.StreamEnv
 import dev.soundbeam.net.CastClient
+import dev.soundbeam.net.CastException
 import dev.soundbeam.net.HeosClient
 import dev.soundbeam.net.Upnp
-import kotlinx.coroutines.launch
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import kotlin.concurrent.thread
 
-/**
- * Notices a speaker that went away (switched off, carried out of range) by checking every 5 s
- * that it still accepts a connection. A speaker paused with its own buttons still does, so
- * SoundBeam never restarts music the user paused on the speaker.
- */
-internal class SpeakerProbe(private val host: String, private val port: Int, private val onGone: () -> Unit) {
-    @Volatile private var running = false
+private const val TAG = "SoundBeam"
 
-    fun start() {
+/** A speaker that fetches this phone's stream over HTTP. */
+abstract class UrlOutput(device: Device) : Output(device) {
+    private var probe: Thread? = null
+
+    /** A stream starts with what was heard in the last seconds, or with silence if nothing was yet: that's played first. */
+    override val startsAfterMs get() = delayMs + env.headStartMissingMs
+
+    protected fun titleFor(env: StreamEnv) = env.song?.title?.takeIf { it.isNotBlank() } ?: "SoundBeam"
+
+    /**
+     * Notices a speaker that went away (switched off, carried out of range) by checking every 5 s that it still accepts a
+     * connection. One paused with its own buttons still does, so music the user paused there never restarts by itself.
+     */
+    protected fun watchFor(port: Int) {
         if (port <= 0) return
-        running = true
-        thread(isDaemon = true, name = "speaker-probe") {
+        probe = thread(isDaemon = true, name = "speaker-probe") {
             var misses = 0
-            while (running) {
+            while (!stopping) {
                 try { Thread.sleep(5000) } catch (_: InterruptedException) { break }
-                if (!running) break
-                val ok = runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 2000) } }.isSuccess
+                if (stopping) break
+                val ok = runCatching { Socket().use { it.connect(InetSocketAddress(device.host, port), 2000) } }.isSuccess
                 misses = if (ok) 0 else misses + 1
-                if (misses >= 3 && running) {
-                    running = false
-                    onGone()
-                }
+                if (misses >= 3 && !stopping) return@thread env.lost(this, "the speaker stopped answering")
             }
         }
     }
 
-    fun stop() {
-        running = false
-    }
+    override fun stop(tell: Boolean) { probe?.interrupt() }
 }
 
 private fun portOf(url: String): Int = runCatching { URL(url).let { if (it.port > 0) it.port else it.defaultPort } }.getOrDefault(0)
 
-/** Plain DLNA / UPnP renderer: pulls the lossless WAV stream. */
-class DlnaOutput(device: Device) : Output(device) {
-    private val r = device.renderer ?: throw IllegalArgumentException("No UPnP description")
-    @Volatile private var started = false
-    private var volume = -1
-    private var probe: SpeakerProbe? = null
+/** A speaker controlled over UPnP. Its remote, its own app or another device can change the volume: UPnP only tells those who ask. */
+abstract class UpnpOutput(device: Device) : UrlOutput(device) {
+    protected val r = device.renderer ?: throw IllegalArgumentException("No UPnP description")
+    @Volatile protected var playing = false
 
+    override val volumePollMs get() = 2000L
+    override fun readVolume() = Upnp.getVolume(r)
+    override fun applyVolume(percent: Int) = Upnp.setVolumeAndUnmute(r, percent)
+
+    protected fun plays() {
+        playing = true
+        watchFor(portOf(r.avTransportUrl))
+    }
+
+    override fun stop(tell: Boolean) {
+        super.stop(tell)
+        if (!playing) return
+        playing = false
+        if (tell) Upnp.stopOurs(r, env.streamKey)
+    }
+}
+
+/** Plain DLNA / UPnP renderer: pulls the lossless WAV stream; some (LG TVs among them) won't play an endless WAV, so AAC comes next. */
+class DlnaOutput(device: Device) : UpnpOutput(device) {
     override fun start(env: StreamEnv) {
-        val np = Engine.nowPlaying.value
-        val meta = Upnp.didl(
-            np?.title?.takeIf { it.isNotBlank() } ?: "SoundBeam", np?.artist, env.wavUrl, "audio/wav",
-            env.artworkUrl(), sonosRadio = false,
-        )
-        Upnp.setUriAndPlay(r, env.wavUrl, meta)
-        started = true
-        if (volume >= 0) runCatching { Upnp.setVolume(r, volume) }
-        probe = SpeakerProbe(device.host, portOf(r.avTransportUrl)) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
-    }
-
-    override fun setVolume(percent: Int) {
-        volume = percent
-        if (started) Engine.scope.launch { runCatching { Upnp.setVolume(r, percent) } }
-    }
-
-    override fun applyVolumeNow(percent: Int) {
-        volume = percent
-        if (started) runCatching { Upnp.setVolume(r, percent) }
-    }
-
-    override fun stop() {
-        probe?.stop()
-        if (started) runCatching { Upnp.stop(r) }
-    }
-
-    override fun abandon() {
-        probe?.stop()
-        started = false
+        fun play(url: String, mime: String) =
+            Upnp.setUriAndPlay(r, url, Upnp.didl(titleFor(env), env.song?.artist, url, mime, env.artworkUrlFor(device.host), sonosRadio = false))
+        try {
+            play(env.wavUrlFor(device.host), "audio/wav")
+        } catch (wav: IOException) {
+            if (stopping) throw wav
+            Log.i(TAG, "${device.name}: WAV refused (${wav.message}); trying AAC")
+            try { play(env.aacUrlFor(device.host), "audio/aac") } catch (e: IOException) { throw IOException("WAV (${wav.message}), AAC (${e.message})") }
+        }
+        plays()
     }
 }
 
@@ -91,131 +91,89 @@ class DlnaOutput(device: Device) : Output(device) {
  * Sonos: plays our AAC stream as an internet radio station (x-rincon-mp3radio), which Sonos
  * buffers well; the current title is delivered as ICY StreamTitle metadata.
  */
-class SonosOutput(device: Device) : Output(device) {
-    private val r = device.renderer ?: throw IllegalArgumentException("No UPnP description")
-    @Volatile private var started = false
-    private var volume = -1
-    private var probe: SpeakerProbe? = null
-
+class SonosOutput(device: Device) : UpnpOutput(device) {
     override fun start(env: StreamEnv) {
-        val uri = env.aacUrl.replaceFirst("http://", "x-rincon-mp3radio://")
-        val meta = Upnp.didl("SoundBeam", null, uri, "audio/aac", env.artworkUrl(), sonosRadio = true)
+        val uri = env.aacUrlFor(device.host).replaceFirst("http://", "x-rincon-mp3radio://")
         try {
-            Upnp.setUriAndPlay(r, uri, meta)
+            Upnp.setUriAndPlay(r, uri, Upnp.didl("SoundBeam", null, uri, "audio/aac", env.artworkUrlFor(device.host), sonosRadio = true))
         } catch (e: IOException) {
-            if (e.message?.contains("800") == true) {
-                throw IOException("This speaker is grouped - select the group coordinator instead")
-            }
+            if (e.message?.contains("800") == true) throw IOException("this speaker is grouped: choose the group's main speaker instead")
             throw e
         }
-        started = true
-        if (volume >= 0) runCatching { Upnp.setVolume(r, volume) }
-        probe = SpeakerProbe(device.host, portOf(r.avTransportUrl)) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
-    }
-
-    override fun setVolume(percent: Int) {
-        volume = percent
-        if (started) Engine.scope.launch { runCatching { Upnp.setVolume(r, percent) } }
-    }
-
-    override fun applyVolumeNow(percent: Int) {
-        volume = percent
-        if (started) runCatching { Upnp.setVolume(r, percent) }
-    }
-
-    override fun stop() {
-        probe?.stop()
-        if (started) runCatching { Upnp.stop(r) }
-    }
-
-    override fun abandon() {
-        probe?.stop()
-        started = false
+        plays()
     }
 }
 
 /** Denon / Marantz HEOS via the HEOS CLI "play_stream" command. */
-class HeosOutput(device: Device) : Output(device) {
+class HeosOutput(device: Device) : UrlOutput(device) {
     private val pid = device.txt["pid"]?.toLongOrNull() ?: throw IllegalArgumentException("No HEOS player id")
-    private var client: HeosClient? = null
-    private var volume = -1
-    private var probe: SpeakerProbe? = null
+    @Volatile private var client: HeosClient? = null
+
+    override val volumePollMs get() = 2000L
+    override fun readVolume() = client?.getVolume(pid)
+    override fun applyVolume(percent: Int) { client?.setVolume(pid, percent) }
 
     override fun start(env: StreamEnv) {
+        // Only a connected client counts: let go of meanwhile, it's told to stop once this has ended
         val c = HeosClient(device.host).connect()
         client = c
-        c.playStream(pid, env.aacUrl)
-        if (volume >= 0) runCatching { c.setVolume(pid, volume) }
-        probe = SpeakerProbe(device.host, HeosClient.PORT) { env.lost(this, "the speaker stopped answering") }.also { it.start() }
+        if (stopping) return
+        c.playStream(pid, env.aacUrlFor(device.host))
+        watchFor(HeosClient.PORT)
     }
 
-    override fun setVolume(percent: Int) {
-        volume = percent
-        client?.let { c -> Engine.scope.launch { runCatching { c.setVolume(pid, percent) } } }
-    }
-
-    override fun applyVolumeNow(percent: Int) {
-        volume = percent
-        client?.let { c -> runCatching { c.setVolume(pid, percent) } }
-    }
-
-    override fun stop() {
-        probe?.stop()
-        client?.let { c ->
-            runCatching { c.stop(pid) }
-            c.close()
-        }
+    override fun stop(tell: Boolean) {
+        super.stop(tell)
+        val c = client ?: return
         client = null
-    }
-
-    override fun abandon() {
-        probe?.stop()
-        client?.close()
-        client = null
+        if (tell) runCatching { c.stop(pid) }
+        c.close()
     }
 }
 
-/** Google Cast: Default Media Receiver playing our AAC stream as a live stream. */
-class CastOutput(device: Device) : Output(device) {
-    private var client: CastClient? = null
-    private var volume = -1
-    @Volatile private var stopping = false
+/**
+ * Google Cast: the Default Media Receiver plays our AAC stream as a live stream, or the lossless WAV stream
+ * when the speaker can't play AAC. The speaker fetches the stream from this phone, so one that never asks
+ * for it points at the network: a VPN, or a Wi-Fi that keeps devices apart.
+ */
+class CastOutput(device: Device) : UrlOutput(device) {
+    @Volatile private var client: CastClient? = null
+
+    // Chromecasts tell everyone connected when their volume changes, so there's no need to ask more than once.
+    override fun readVolume(): Int? = client?.let { c -> c.volume ?: run { c.getStatus(3000); c.volume } }
+    override fun applyVolume(percent: Int) { client?.setVolume(percent) }
 
     override fun start(env: StreamEnv) {
-        val c = CastClient(device.host, device.port)
-        c.onClosed = { why ->
-            if (!stopping) env.lost(this, why)
-        }
-        c.connect()
+        val c = CastClient(device.host, device.port) { Log.i(TAG, "${device.name}: $it") }
+        c.onClosed = { why, ended -> if (!stopping) { if (ended) env.ended(this, why) else env.lost(this, why) } }
+        c.onVolume = { v -> if (!stopping) reportVolume(v) }
+        try { c.connect() } catch (e: Exception) { c.close(); throw e }
+        // Only a connected client counts: let go of meanwhile, it's told to stop once this has ended
         client = c
-        val np = Engine.nowPlaying.value
-        c.load(
-            env.aacUrl, "audio/aac",
-            np?.title?.takeIf { it.isNotBlank() } ?: "SoundBeam",
-            np?.artist, env.artworkUrl(),
-        )
-        if (volume >= 0) runCatching { c.setVolume(volume) }
+        if (stopping) return
+        val title = titleFor(env)
+        val art = env.artworkUrlFor(device.host)
+        val since = SystemClock.elapsedRealtime()
+        try {
+            try {
+                c.load(env.aacUrlFor(device.host), "audio/aac", title, env.song?.artist, art)
+            } catch (e: CastException) {
+                if (!e.format || stopping) throw e
+                Log.i(TAG, "${device.name}: AAC refused (${e.message}); trying WAV")
+                c.load(env.wavUrlFor(device.host), "audio/wav", title, env.song?.artist, art)
+            }
+        } catch (e: CastException) {
+            // A single speaker fetches the stream itself (a group's leader may be another device, hence the port check)
+            if (device.port == 8009 && env.lastFetchBy(device.host) < since) {
+                throw CastException("${e.message}. It never asked this phone for the audio: is a VPN on, or is the phone on another Wi-Fi?")
+            }
+            throw e
+        }
     }
 
-    override fun setVolume(percent: Int) {
-        volume = percent
-        client?.let { c -> Engine.scope.launch { runCatching { c.setVolume(percent) } } }
-    }
-
-    override fun applyVolumeNow(percent: Int) {
-        volume = percent
-        client?.let { c -> runCatching { c.setVolume(percent) } }
-    }
-
-    override fun stop() {
-        stopping = true
-        client?.stop()
-        client = null
-    }
-
-    override fun abandon() {
-        stopping = true
-        client?.close()
+    override fun stop(tell: Boolean) {
+        super.stop(tell)
+        client?.let { if (tell) it.stop() else it.close() }
         client = null
     }
 }

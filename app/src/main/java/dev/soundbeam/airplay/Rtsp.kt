@@ -45,6 +45,9 @@ class RtspConnection(val host: String, val port: Int) {
         output = socket.getOutputStream()
     }
 
+    /** How long to wait for each answer from now on. */
+    fun answerWithin(ms: Int) { runCatching { socket.soTimeout = ms } }
+
     fun enableEncryption(sharedSecret: ByteArray) {
         writeKey = Crypto.hkdfSha512(sharedSecret, "Control-Salt", "Control-Write-Encryption-Key")
         readKey = Crypto.hkdfSha512(sharedSecret, "Control-Salt", "Control-Read-Encryption-Key")
@@ -120,6 +123,7 @@ class RtspConnection(val host: String, val port: Int) {
             if (c < 0) return if (sb.isEmpty()) null else sb.toString()
             if (c == '\n'.code) return sb.toString().trimEnd('\r')
             sb.append(c.toChar())
+            if (sb.length > MAX_LINE) throw IOException("An answer from $host that's not an AirPlay speaker's")
         }
     }
 
@@ -133,9 +137,11 @@ class RtspConnection(val host: String, val port: Int) {
             val line = readLine() ?: break
             if (line.isEmpty()) break
             val idx = line.indexOf(':')
+            if (headers.size > 100) throw IOException("An answer from $host that's not an AirPlay speaker's")
             if (idx > 0) headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
         }
         val len = headers["content-length"]?.toIntOrNull() ?: 0
+        if (len !in 0..MAX_BODY) throw IOException("An answer of $len bytes from $host is not an AirPlay speaker's")
         val body = ByteArray(len)
         for (i in 0 until len) {
             val b = readByte()
@@ -150,6 +156,10 @@ class RtspConnection(val host: String, val port: Int) {
     }
 
     companion object {
+        /** Speakers' answers are a few KB; more would only use up memory. */
+        private const val MAX_BODY = 1 shl 20
+        private const val MAX_LINE = 1 shl 14
+
         fun readExactly(input: InputStream, n: Int): ByteArray {
             val buf = ByteArray(n)
             var off = 0

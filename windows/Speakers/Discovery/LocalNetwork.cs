@@ -9,9 +9,11 @@ public static class LocalNetwork
 {
     public sealed record Interface(IPAddress Address, IPAddress Broadcast, string Name);
 
+    /// <summary>The network cards first: a VPN also counts as a network, but nothing at home can reach an address on it.</summary>
     public static List<Interface> Interfaces()
     {
         var list = new List<Interface>();
+        var cards = new HashSet<Interface>();
         try
         {
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -27,13 +29,40 @@ public static class LocalNetwork
                     byte[] mask = ua.IPv4Mask?.GetAddressBytes() ?? [255, 255, 255, 0];
                     var bc = new byte[4];
                     for (int i = 0; i < 4; i++) bc[i] = (byte)(ip[i] | ~mask[i]);
-                    list.Add(new Interface(ua.Address, new IPAddress(bc), nic.Name));
+                    var found = new Interface(ua.Address, new IPAddress(bc), nic.Name);
+                    list.Add(found);
+                    // A VPN's adapter has a type of its own, or an address with no network around it (/32)
+                    if (nic.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet
+                        && !mask.All(b => b == 255)) cards.Add(found);
                 }
             }
         }
         catch
         {
         }
+        return list.OrderBy(i => cards.Contains(i) ? 0 : 1).ToList();
+    }
+
+    private static List<(IPAddress Address, IPAddress Mask)>? _subnets;
+
+    static LocalNetwork() => NetworkChange.NetworkAddressChanged += (_, _) => Volatile.Write(ref _subnets, null);
+
+    /// <summary>Every network this PC is on right now, VPNs too. Asking Windows is slow, so it's asked once per change.</summary>
+    public static IReadOnlyList<(IPAddress Address, IPAddress Mask)> Subnets()
+    {
+        if (Volatile.Read(ref _subnets) is { } known) return known;
+        var list = new List<(IPAddress, IPAddress)>();
+        try
+        {
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && ua.IPv4Mask is { } m && !m.Equals(IPAddress.Any)) list.Add((ua.Address, m));
+            }
+        }
+        catch (NetworkInformationException) { return []; }
+        Volatile.Write(ref _subnets, list);
         return list;
     }
 

@@ -2,6 +2,7 @@ package dev.soundbeam.core
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import dev.soundbeam.live.LiveProtocol
 import dev.soundbeam.net.HeosClient
 import dev.soundbeam.net.Mdns
 import dev.soundbeam.net.MdnsService
@@ -10,7 +11,8 @@ import dev.soundbeam.net.localIpAddress
 import dev.soundbeam.outputs.AriaCastOutput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -18,76 +20,51 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 
-/** Runs every discovery mechanism in parallel and merges the results into one device list. */
+/** Looks for speakers in every way there is, all at once, and tells of each as it answers. */
 object Discovery {
     private const val AIRPLAY = "_airplay._tcp.local"
     private const val RAOP = "_raop._tcp.local"
     private const val CAST = "_googlecast._tcp.local"
     private const val ARIACAST = "_audiocast._tcp.local"
 
-    suspend fun scan(ctx: Context): List<Device> = coroutineScope {
-        val ssdp = async { runCatching { SsdpScanner.scan(ctx) }.getOrNull() }
-        val mdns = async { runCatching { Mdns.browse(ctx, listOf(AIRPLAY, RAOP, CAST, ARIACAST)) }.getOrDefault(emptyList()) }
-        val aria = async { runCatching { ariaCastBroadcast(ctx) }.getOrDefault(emptyList()) }
-        val live = async(Dispatchers.IO) {
-            runCatching { dev.soundbeam.live.LiveProtocol.discover() }.getOrDefault(emptyList()).map {
-                if (it.kind == "receiver") {
-                    // A SoundBeam Receiver (Fire TV / Android TV) that speaks the low-delay Live protocol
-                    Device("rx:${it.host}", it.name, Protocol.RECEIVER, it.host, it.port, txt = mapOf("live" to "1"), model = "SoundBeam Receiver")
-                } else {
-                    Device("live:${it.host}", it.name, Protocol.LIVE, it.host, it.port, model = "Listening")
-                }
+    /** Takes a few seconds, and returns when nothing more is to come. */
+    fun search(ctx: Context, found: (List<Device>) -> Unit) = runBlocking(Dispatchers.IO) {
+        // A SoundBeam Receiver answers twice: the quick Live connection is the one to use, so the other waits for that
+        val live = async {
+            runCatching { LiveProtocol.discover() }.getOrDefault(emptyList()).map {
+                if (it.kind == "receiver") Device("rx:${it.host}", it.name, Protocol.RECEIVER, it.host, it.port, txt = mapOf("live" to "1"), model = "SoundBeam Receiver")
+                else Device("live:${it.host}", it.name, Protocol.LIVE, it.host, it.port, model = "Listening")
+            }.also { if (it.isNotEmpty()) found(it) }
+        }
+        suspend fun aria(d: List<Device>) {
+            if (d.isEmpty()) return
+            val quick = live.await().map { it.host }
+            d.filter { it.protocol != Protocol.RECEIVER || it.host !in quick }.let { if (it.isNotEmpty()) found(it) }
+        }
+        launch { runCatching { aria(ariaCastBroadcast(ctx)) } }
+        launch {
+            runCatching {
+                val all = Mdns.browse(ctx, listOf(AIRPLAY, RAOP, CAST, ARIACAST)) { s -> (airplay(s) + cast(s)).let { if (it.isNotEmpty()) found(it) } }
+                found(airplay(all) + cast(all))
+                aria(all.filter { it.type == ARIACAST }.map { ariaDevice(it.instance, it.host, it.port, it.txt) })
             }
         }
-
-        val devices = ArrayList<Device>()
-        val services = mdns.await()
-        devices += airplay(services)
-        devices += cast(services)
-        devices += services.filter { it.type == ARIACAST }.map { ariaDevice(it.instance, it.host, it.port, it.txt) }
-        devices += aria.await()
-        devices += live.await()
-
-        ssdp.await()?.let { res ->
-            for (r in res.renderers) {
-                devices += Device(
-                    id = "upnp:${r.id}",
-                    name = r.name,
-                    protocol = if (r.isSonos) Protocol.SONOS else Protocol.DLNA,
-                    host = r.host,
-                    port = 0,
-                    renderer = r,
-                    model = listOf(r.manufacturer, r.model).filter { it.isNotBlank() }.joinToString(" "),
-                )
-            }
-            res.heosHosts.firstOrNull()?.let { hub ->
-                devices += withContext(Dispatchers.IO) {
-                    runCatching {
-                        HeosClient(hub).connect().use { c ->
-                            c.players().map { p ->
-                                Device(
-                                    id = "heos:${p.pid}",
-                                    name = p.name,
-                                    protocol = Protocol.HEOS,
-                                    host = p.ip.ifEmpty { hub },
-                                    port = HeosClient.PORT,
-                                    txt = mapOf("pid" to p.pid.toString()),
-                                    model = p.model,
-                                )
-                            }
-                        }
-                    }.getOrDefault(emptyList())
-                }
+        launch {
+            var hub = true
+            runCatching {
+                SsdpScanner.scan(ctx, renderer = { r ->
+                    found(listOf(Device("upnp:${r.id}", r.name, if (r.isSonos) Protocol.SONOS else Protocol.DLNA, r.host, 0, renderer = r,
+                        model = listOf(r.manufacturer, r.model).filter { it.isNotBlank() }.joinToString(" "))))
+                }, heos = { host -> if (hub) { hub = false; found(heos(host)) } }) // one player knows all the others
             }
         }
-
-        // Prefer the low-delay Live connection over AriaCast for SoundBeam Receivers
-        val liveReceiverHosts = devices.filter { it.protocol == Protocol.RECEIVER && it.txt["live"] == "1" }.map { it.host }.toSet()
-        devices.removeAll { it.protocol == Protocol.RECEIVER && it.txt["live"] != "1" && it.host in liveReceiverHosts }
-
-        devices.distinctBy { it.id }
-            .sortedWith(compareBy<Device>({ it.protocol.ordinal }, { it.name.lowercase() }))
     }
+
+    private fun heos(hub: String): List<Device> = runCatching {
+        HeosClient(hub).connect().use { c ->
+            c.players().map { p -> Device("heos:${p.pid}", p.name, Protocol.HEOS, p.ip.ifEmpty { hub }, HeosClient.PORT, txt = mapOf("pid" to p.pid.toString()), model = p.model) }
+        }
+    }.getOrDefault(emptyList())
 
     // ------------------------------------------------------------------------------ AirPlay
 
@@ -187,8 +164,7 @@ object Discovery {
                         val p = DatagramPacket(buf, buf.size)
                         s.receive(p)
                         val j = runCatching { JSONObject(String(p.data, 0, p.length)) }.getOrNull() ?: continue
-                        val host = j.optString("ip").ifEmpty { p.address.hostAddress.orEmpty() }
-                        if (host.isEmpty()) continue
+                        val host = p.address.hostAddress ?: continue // not what it says: an answer mustn't lead to some other machine
                         val port = j.optInt("port", AriaCastOutput.DEFAULT_PORT)
                         val txt = buildMap {
                             j.optString("platform").takeIf { it.isNotEmpty() }?.let { put("platform", it) }

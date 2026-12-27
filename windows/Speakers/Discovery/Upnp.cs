@@ -19,9 +19,11 @@ public static class Ssdp
         "urn:schemas-denon-com:device:ACT-Denon:1",
     };
 
-    public static SsdpResult Scan(TimeSpan timeout, CancellationToken cancel = default)
+    /// <param name="found">Told about each device as soon as its description is read.</param>
+    public static SsdpResult Scan(TimeSpan timeout, CancellationToken cancel = default, Action<UpnpRenderer>? found = null)
     {
-        var locations = new List<string>();
+        var locations = new List<(string Url, IPAddress From)>();
+        var reading = new List<Task<UpnpRenderer?>>();
         var heos = new List<string>();
         var senders = LocalNetwork.OpenSockets(broadcast: false);
         try
@@ -59,9 +61,16 @@ public static class Ssdp
                         string h = from.Address.ToString();
                         if (!heos.Contains(h)) heos.Add(h);
                     }
-                    else if (headers.TryGetValue("LOCATION", out string? loc) && !locations.Contains(loc))
+                    else if (headers.TryGetValue("LOCATION", out string? loc) && !locations.Any(l => l.Url == loc))
                     {
-                        locations.Add(loc);
+                        locations.Add((loc, from.Address));
+                        IPAddress who = from.Address;
+                        reading.Add(Task.Run(() =>
+                        {
+                            UpnpRenderer? r = IsFrom(loc, who) ? Describe(loc) : null;
+                            if (r != null) found?.Invoke(r);
+                            return r;
+                        }));
                     }
                 }
             }, cancel);
@@ -71,12 +80,26 @@ public static class Ssdp
             foreach (var (_, s) in senders) s.Dispose();
         }
 
-        var renderers = locations.AsParallel().Select(Describe).Where(r => r != null).Select(r => r!)
+        var renderers = Task.WhenAll(reading).GetAwaiter().GetResult().Where(r => r != null).Select(r => r!)
             .GroupBy(r => r.Id).Select(g => g.First()).ToList();
         return new SsdpResult(renderers, heos);
     }
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
+    /// <summary>Descriptions are a few KB; anything bigger isn't one. A redirect would lead somewhere else than the speaker.</summary>
+    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 256 * 1024 };
+
+    /// <summary>
+    /// Whether a description's address is the device that answered. Anything on the network can answer a search, and its
+    /// answer mustn't make this PC fetch from, or send commands to, some other machine.
+    /// </summary>
+    internal static bool IsFrom(string location, IPAddress from)
+    {
+        if (!Uri.TryCreate(location, UriKind.Absolute, out Uri? u) || u.Scheme != Uri.UriSchemeHttp) return false;
+        if (IPAddress.TryParse(u.Host, out IPAddress? ip)) return ip.Equals(from);
+        try { return Dns.GetHostAddresses(u.Host).Any(a => a.Equals(from)); }
+        catch { return false; }
+    }
 
     public static UpnpRenderer? Describe(string location)
     {
@@ -107,7 +130,9 @@ public static class Ssdp
             string? type = service.Elements().FirstOrDefault(e => e.Name.LocalName == "serviceType")?.Value.Trim();
             string? ctl = service.Elements().FirstOrDefault(e => e.Name.LocalName == "controlURL")?.Value.Trim();
             if (type == null || ctl == null) continue;
-            string abs = new Uri(baseUri, ctl).ToString();
+            var url = new Uri(baseUri, ctl);
+            if (url.Scheme != Uri.UriSchemeHttp || !url.Host.Equals(baseUri.Host, StringComparison.OrdinalIgnoreCase)) continue;
+            string abs = url.ToString();
             if (type.Contains(":AVTransport:") && av == null) av = (abs, type);
             if (type.Contains(":RenderingControl:") && rc == null) rc = (abs, type);
         }
@@ -120,7 +145,11 @@ public static class Ssdp
 /// <summary>Minimal UPnP AVTransport / RenderingControl client.</summary>
 public static class Upnp
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 256 * 1024 };
+
+    /// <summary>Questions are answered at once or not at all; a speaker that went away mustn't hold up the next one.</summary>
+    private static readonly TimeSpan AskTimeout = TimeSpan.FromSeconds(3);
 
     public static void SetUriAndPlay(UpnpRenderer r, string uri, string metadata)
     {
@@ -148,6 +177,15 @@ public static class Upnp
 
     public static void Stop(UpnpRenderer r) => Soap(r.AvTransportUrl, r.AvTransportType, "Stop", [("InstanceID", "0")]);
 
+    /// <summary>Stops our own stream, which has <paramref name="key"/> in its address. What another app plays there by now goes on.</summary>
+    public static void StopOurs(UpnpRenderer r, string key)
+    {
+        string? uri = null;
+        try { uri = Value(Soap(r.AvTransportUrl, r.AvTransportType, "GetMediaInfo", [("InstanceID", "0")], AskTimeout), "CurrentURI"); }
+        catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException) { } // it can't say
+        if (string.IsNullOrEmpty(uri) || uri.Contains(key)) Stop(r);
+    }
+
     public static void SetVolume(UpnpRenderer r, int volume)
     {
         if (r.RenderingControlUrl == null || r.RenderingControlType == null) return;
@@ -155,7 +193,61 @@ public static class Upnp
             [("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", Math.Clamp(volume, 0, 100).ToString())]);
     }
 
-    private static void Soap(string url, string serviceType, string action, (string Key, string Value)[] args)
+    /// <summary>The speaker's own volume, 0-100 (0 while it's muted); null if it has no volume control.</summary>
+    public static int? GetVolume(UpnpRenderer r)
+    {
+        if (r.RenderingControlUrl == null || r.RenderingControlType == null) return null;
+        (string, string)[] which = [("InstanceID", "0"), ("Channel", "Master")];
+        if (Value(Soap(r.RenderingControlUrl, r.RenderingControlType, "GetVolume", which, AskTimeout), "CurrentVolume") is not { } v
+            || !int.TryParse(v, out int volume)) return null;
+        bool muted = false;
+        try { muted = Value(Soap(r.RenderingControlUrl, r.RenderingControlType, "GetMute", which, AskTimeout), "CurrentMute") is "1" or "true" or "True"; }
+        catch (IOException) { } // no mute
+        if (muted) Muted[r.RenderingControlUrl] = true; else Muted.TryRemove(r.RenderingControlUrl, out _);
+        return muted ? 0 : Math.Clamp(volume, 0, 100);
+    }
+
+    /// <summary>Speakers last seen muted (by RenderingControl address): setting a volume takes that mute off.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> Muted = new();
+
+    /// <summary>Sets the volume and, for anything but 0, takes the mute off: else turning a muted speaker up does nothing.</summary>
+    public static void SetVolumeAndUnmute(UpnpRenderer r, int volume)
+    {
+        SetVolume(r, volume);
+        if (volume > 0 && r.RenderingControlUrl is { } url && Muted.TryRemove(url, out _))
+            Soap(url, r.RenderingControlType!, "SetMute", [("InstanceID", "0"), ("Channel", "Master"), ("DesiredMute", "0")], AskTimeout);
+    }
+
+    /// <summary>What the speaker does now ("PLAYING", "STOPPED"…) and the address of what it plays.</summary>
+    public static (string State, string Uri) Playing(UpnpRenderer r)
+    {
+        string state = Value(Soap(r.AvTransportUrl, r.AvTransportType, "GetTransportInfo", [("InstanceID", "0")], AskTimeout), "CurrentTransportState") ?? "";
+        string uri = "";
+        try { uri = Value(Soap(r.AvTransportUrl, r.AvTransportType, "GetMediaInfo", [("InstanceID", "0")], AskTimeout), "CurrentURI") ?? ""; }
+        catch (IOException) { }
+        return (state, uri);
+    }
+
+    /// <summary>The title it plays now ("Playing" when it doesn't say), or null when it isn't playing.</summary>
+    public static string? NowPlaying(UpnpRenderer r)
+    {
+        if (Value(Soap(r.AvTransportUrl, r.AvTransportType, "GetTransportInfo", [("InstanceID", "0")], AskTimeout), "CurrentTransportState") is not "PLAYING") return null;
+        string? title = null;
+        try
+        {
+            // The metadata is XML inside the reply's XML.
+            if (Value(Soap(r.AvTransportUrl, r.AvTransportType, "GetPositionInfo", [("InstanceID", "0")], AskTimeout), "TrackMetaData") is { Length: > 0 } meta)
+                title = Value(meta, "title");
+        }
+        catch (IOException) { }
+        return title is { Length: > 0 and < 200 } t ? t : "something";
+    }
+
+    /// <summary>The text of the first <paramref name="tag"/> in a reply, whatever its prefix.</summary>
+    internal static string? Value(string xml, string tag) =>
+        Regex.Match(xml, $@"<(?:\w+:)?{tag}(?:\s[^>]*)?>([^<]*)<") is { Success: true } m ? WebUtility.HtmlDecode(m.Groups[1].Value.Trim()) : null;
+
+    private static string Soap(string url, string serviceType, string action, (string Key, string Value)[] args, TimeSpan? timeout = null)
     {
         var body = new StringBuilder();
         body.Append("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
@@ -169,7 +261,8 @@ public static class Upnp
         req.Content = new StringContent(body.ToString(), Encoding.UTF8);
         req.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("text/xml; charset=\"utf-8\"");
         req.Headers.TryAddWithoutValidation("SOAPACTION", $"\"{serviceType}#{action}\"");
-        using HttpResponseMessage resp = Http.Send(req);
+        using var cts = new CancellationTokenSource(timeout ?? Timeout.InfiniteTimeSpan);
+        using HttpResponseMessage resp = Send(req, cts.Token, action);
         if (!resp.IsSuccessStatusCode)
         {
             string err = "";
@@ -177,6 +270,14 @@ public static class Upnp
             string? code = Regex.Match(err, @"<errorCode>(\d+)</errorCode>") is { Success: true } m ? m.Groups[1].Value : null;
             throw new IOException($"{action} failed (HTTP {(int)resp.StatusCode}{(code != null ? ", UPnP error " + code : "")})");
         }
+        return resp.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
+    }
+
+    private static HttpResponseMessage Send(HttpRequestMessage req, CancellationToken cancel, string action)
+    {
+        try { return Http.Send(req, cancel); }
+        catch (OperationCanceledException) { throw new IOException($"{action}: no answer"); }
+        catch (HttpRequestException e) { throw new IOException($"{action}: {e.Message}", e); }
     }
 
     public static string Esc(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
